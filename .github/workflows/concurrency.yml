@@ -1,0 +1,94 @@
+name: Concurrency tests
+
+# Reusable workflow running the concurrency tests (loom, Miri with many seeds), called by `ci.yml`
+# with lightweight parameters, and by `nightly.yml` with thorough ones.
+on:
+  workflow_call:
+    inputs:
+      miri-seeds:
+        description: Total number of Miri seeds, split across the runners
+        type: number
+        required: true
+      miri-runners:
+        description: Number of runners per Miri configuration and preemption rate
+        type: number
+        required: true
+      miri-preemption-rates:
+        description: JSON array of Miri preemption rates, each one running all the seeds
+        type: string
+        default: '["0.01"]'
+      loom-preemptions:
+        description: Loom `LOOM_MAX_PREEMPTIONS` (never unbounded)
+        type: number
+        required: true
+
+jobs:
+  loom:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        features: ["", --features=domain-gc]
+    steps:
+      - uses: actions/checkout@v6
+      - name: update toolchain
+        run: rustup update stable && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: loom-${{ matrix.features }}
+      # Domains without asymmetric barriers are skipped by the model anyway, see `tests/loom`
+      - name: test
+        run: cargo test --release --tests ${{ matrix.features }} -- --skip _d__ --skip _di__
+        env:
+          RUSTFLAGS: "--cfg loom -C debug_assertions"
+          LOOM_MAX_PREEMPTIONS: ${{ inputs.loom-preemptions }}
+      - name: test hazarc_test_generation_wrap
+        run: >-
+          cargo test --release --test hazarc ${{ matrix.features }} --
+          concurrent_loads:: --skip _d__ --skip _di__ --skip serialized
+        env:
+          RUSTFLAGS: "--cfg loom -C debug_assertions --cfg=hazarc_test_generation_wrap"
+          LOOM_MAX_PREEMPTIONS: ${{ inputs.loom-preemptions }}
+
+  compute-miri-seeds:
+    runs-on: ubuntu-latest
+    outputs:
+      seeds: ${{ steps.compute-seeds.outputs.seeds }}
+    steps:
+      - id: compute-seeds
+        run: python3 -c "print('seeds=' + str([f'{i}..{i+$TOTAL//$RUNNERS}' for i in range(0,$TOTAL,$TOTAL//$RUNNERS)]))" >> $GITHUB_OUTPUT
+        env:
+          TOTAL: ${{ inputs.miri-seeds }}
+          RUNNERS: ${{ inputs.miri-runners }}
+
+  miri:
+    needs: compute-miri-seeds
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        # Seeds are useless without threads, so only threaded tests are run
+        config:
+          - name: default
+            args: "-- $(python3 .github/scripts/threaded_tests.py)"
+          - name: domain-gc
+            args: "--features=domain-gc -- gc_concurrent_write:: drop_atomic_arc_concurrent_borrow_drop::"
+          # Non-x86 code path without asymmetric barriers, i.e. the SeqCst fence of the writer's
+          # scan, so `dm!` and `dim!` domains are skipped
+          - name: aarch64
+            args: >-
+              --target aarch64-unknown-linux-gnu --
+              concurrent_loads:: borrow_happens_before_drop:: monotonic_loads:: seq_cst_ordering::
+              --skip _dm_ --skip _dim_
+        seeds: ${{ fromJson(needs.compute-miri-seeds.outputs.seeds) }}
+        preemption-rate: ${{ fromJson(inputs.miri-preemption-rates) }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: install miri
+        run: rustup install nightly && rustup +nightly component add miri
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: miri-${{ matrix.config.name }}
+      - name: miri
+        run: cargo +nightly miri test --test hazarc ${{ matrix.config.args }}
+        env:
+          MIRIFLAGS: -Zmiri-many-seeds=${{ matrix.seeds }} -Zmiri-preemption-rate=${{ matrix.preemption-rate }}

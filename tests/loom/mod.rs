@@ -4,30 +4,72 @@
 compile_error!("loom tests requires debug_assertions enabled");
 
 #[cfg(not(loom))]
-pub use std::{cell::Cell, sync::atomic::fence, sync::Arc, thread};
+pub use std::sync::Arc;
+#[cfg(all(not(loom), not(feature = "domain-gc")))]
+pub use std::thread;
+#[cfg(not(loom))]
+pub use std::{cell::Cell, sync::atomic::fence};
 
-use hazarc::domain::Domain;
+use hazarc::{
+    arc::ArcPtr,
+    atomic::AtomicArcPtr,
+    domain::{Domain, DomainExt},
+};
+// TODO
+// The loom `Arc` detects the leaks, unlike `std::sync::Arc`
 #[cfg(loom)]
 pub use loom::{cell::Cell, sync::atomic::fence, sync::Arc};
 
+// TODO
+/// Domain usable with [`model`], whose writes depend on the reclamation.
+pub trait ModelDomain: Domain {
+    // TODO
+    /// [`AtomicArcPtr::store`], followed by a reclamation with deferred reclamation, so the
+    /// retired Arc is reclaimed while the other threads run.
+    fn store<A: ArcPtr>(atomic_arc: &AtomicArcPtr<A, Self>, arc: A);
+
+    /// [`AtomicArcPtr::swap_static`], only with deferred reclamation.
+    fn store_and_retire<A: ArcPtr + Send + Sync + 'static>(
+        atomic_arc: std::sync::Arc<AtomicArcPtr<A, Self>>,
+        arc: A,
+    );
+
+    // TODO
+    /// `DomainExt::reclaim` with deferred reclamation, 0 with immediate reclamation, which never
+    /// retires.
+    fn reclaim() -> usize;
+
+    // TODO
+    /// `DomainExt::has_retired` with deferred reclamation, `false` with immediate reclamation.
+    fn has_retired() -> bool;
+}
+
+// TODO
 /// Wraps `loom::model`, releasing the main thread's node of domain `D` at the end of each
 /// iteration: loom drops lazy statics before main thread-locals, so a node acquired by a load in
-/// the main thread must be released first.
+/// the main thread must be released first. The retired Arcs are reclaimed at the end of each
+/// iteration.
 ///
 /// Loom doesn't support `SeqCst` operations, so domains without asymmetric barriers, which rely
 /// on them, are skipped.
-#[cfg_attr(not(loom), allow(clippy::extra_unused_type_parameters))]
-pub fn model<D: Domain>(f: impl Fn() + Sync + Send + 'static) {
+pub fn model<D: ModelDomain>(f: impl Fn() + Sync + Send + 'static) {
     #[cfg(not(loom))]
-    f();
+    {
+        #[cfg(feature = "domain-gc")]
+        thread::RELEASE_NODE.with(|release| release.set(Some(D::release_thread_local_node)));
+        f();
+        D::reclaim();
+        assert!(!D::has_retired(), "retired Arcs still borrowed");
+    }
     #[cfg(loom)]
     if std::any::TypeId::of::<D::Synchronization>()
         != std::any::TypeId::of::<hazarc::domain::Sequential>()
     {
-        use hazarc::domain::DomainExt;
         loom::model(move || {
             f();
             D::release_thread_local_node();
+            D::reclaim();
+            assert!(!D::has_retired(), "retired Arcs still borrowed");
         });
     }
 }
@@ -51,6 +93,54 @@ const _: () = {
     #[global_allocator]
     static ALLOCATOR: LeakingAllocator = LeakingAllocator;
 };
+
+// TODO
+/// `std::thread` with a `scope` whose spawned threads release the node of the model's domain at
+/// the end of their main function: `std::thread::scope` doesn't wait for the thread-local
+/// destructors, which release the nodes otherwise, so with `domain-gc`, the last one would run its
+/// reclamation concurrently with the final one of `model`, which would skip the rings it holds.
+#[cfg(all(not(loom), feature = "domain-gc"))]
+pub mod thread {
+    use std::cell::Cell;
+    pub use std::thread::*;
+
+    thread_local! {
+        // TODO
+        /// The node release of the model's domain, set by `model` in the test's thread.
+        pub static RELEASE_NODE: Cell<Option<fn()>> = const { Cell::new(None) };
+    }
+
+    pub struct Scope<'scope, 'env> {
+        scope: &'scope std::thread::Scope<'scope, 'env>,
+        release_node: Option<fn()>,
+    }
+
+    impl<'scope> Scope<'scope, '_> {
+        pub fn spawn<T: Send + 'scope>(
+            &self,
+            f: impl FnOnce() -> T + Send + 'scope,
+        ) -> ScopedJoinHandle<'scope, T> {
+            let release_node = self.release_node;
+            self.scope.spawn(move || {
+                let result = f();
+                if let Some(release_node) = release_node {
+                    release_node();
+                }
+                result
+            })
+        }
+    }
+
+    pub fn scope<'env, T>(f: impl for<'scope> FnOnce(&Scope<'scope, 'env>) -> T) -> T {
+        let release_node = RELEASE_NODE.with(Cell::get);
+        std::thread::scope(|scope| {
+            f(&Scope {
+                scope,
+                release_node,
+            })
+        })
+    }
+}
 
 #[cfg(loom)]
 pub mod thread {

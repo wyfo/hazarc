@@ -1,4 +1,4 @@
-//! Cache wrapper to optimize atomic loads of `Arc`-like pointers.
+//! Cache wrapper to optimize atomic loads of Arc-like pointers.
 
 use crate::{
     arc::NonNullArcPtr,
@@ -29,7 +29,7 @@ use crate::{
 /// ```rust
 /// # use std::sync::Arc;
 /// # hazarc::domain!(Domain);
-/// # type AtomicArcPtr<A> = hazarc::atomic::AtomicArcPtr<A, Domain, hazarc::write_policy::Concurrent>;
+/// # type AtomicArcPtr<A> = hazarc::atomic::AtomicArcPtr<A, Domain>;
 /// let atomic_arc = Arc::new(AtomicArcPtr::<Option<Arc<usize>>>::none());
 /// let mut cache = hazarc::Cache::new(atomic_arc);
 /// assert_eq!(cache.load_opt(), None);
@@ -97,7 +97,7 @@ impl<A: AtomicArcRef> From<A> for Cache<A> {
 mod tests {
     use alloc::sync::Arc;
 
-    use crate::{atomic::AtomicArcPtr, domain, write_policy::Concurrent, AtomicArc, Cache};
+    use crate::{atomic::AtomicArcPtr, domain, AtomicArc, Cache};
 
     #[test]
     fn cache() {
@@ -113,8 +113,7 @@ mod tests {
     #[test]
     fn cache_option() {
         domain!(TestDomain(slots = 1));
-        let atomic_arc =
-            Arc::new(AtomicArcPtr::<Option<Arc<usize>>, TestDomain, Concurrent>::from(0));
+        let atomic_arc = Arc::new(AtomicArcPtr::<Option<Arc<usize>>, TestDomain>::from(0));
         let mut cache = Cache::new(atomic_arc);
         assert_eq!(**cache.load_opt().unwrap(), 0);
         cache.inner().store(None);

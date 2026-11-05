@@ -84,11 +84,11 @@ fn task(shared_cfg: &AtomicArc<Config, NoStdDomain>) {
 }
 ```
 
-## Write policy
+## Swap concurrency
 
-`AtomicArc` has a generic `WritePolicy` parameter with the following variants:
-- `Serialized`: writes on a given `AtomicArc` should be serialized — with a mutex, a MPSC task, etc. Concurrent writes are still safe with this policy, but can provoke non-monotonic reads, i.e. a subsequent load may observe an older value than a previous load.
-- `Concurrent` (the default): writes on a given `AtomicArc` can be concurrent. This adds a small overhead to the non-critical path of reads, and a larger overhead to writes on 32-bit platforms.
+Every write of an `AtomicArc`, including `store` and `compare_exchange`, is a swap of its Arc. `AtomicArc` has a generic `SwapConcurrency` parameter with the following variants:
+- `Serialized`: swaps on a given `AtomicArc` should be serialized — with a mutex, a MPSC task, etc. Concurrent swaps are still safe with `Serialized`, but can provoke non-monotonic reads, i.e. a subsequent load may observe an older value than a previous load.
+- `Concurrent` (the default): swaps on a given `AtomicArc` can be concurrent. This adds a small overhead to the non-critical path of reads, and a larger overhead to swaps on 32-bit platforms.
 
 ## Wait-freedom
 
@@ -120,7 +120,7 @@ This library uses unsafe code to deal with `AtomicPtr` manipulation and DST allo
 - Manual/automatic domain deallocation
 - Domain's slot count has a small impact on `AtomicArc::swap` performance; the default domain has more slots (32 vs 8)
 - Wait-free `AtomicArc::swap` — `ArcSwap::swap` is only lock-free
-- Optimized `Serialized` write policy
+- Optimized `Serialized` swap concurrency
 - Fewer atomic RMW instructions
 - `AtomicArc::load` critical path fully inlined
 - Process-wide memory barriers support, e.g. Linux `membarrier`, to make `AtomicArc::load` even faster

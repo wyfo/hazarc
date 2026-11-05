@@ -1,18 +1,18 @@
-//! Generic traits for `Arc`-like pointer types
+//! Generic traits for Arc-like pointer types.
 
 #[cfg(target_has_atomic = "ptr")]
-use alloc::sync::Arc;
+use alloc::sync::Arc as StdArc;
 use core::{mem, mem::ManuallyDrop, ops::Deref, pin::Pin, ptr};
 
 #[allow(unused_imports)]
-use crate::msrv::{ResultExt, StrictProvenance};
-use crate::{atomic::ArcPtrBorrow, domain::Domain, NULL};
+use crate::msrv::{hint, ResultExt, StrictProvenance};
+use crate::{atomic::ArcPtrBorrow, domain::Domain, utils::NULL};
 
-/// An `Arc`-like pointer.
+/// An Arc-like pointer.
 ///
 /// # Safety
 ///
-/// Implementors must have the same semantics as [`Arc`]. The pointer returned by
+/// Implementors must have the same semantics as [`StdArc`]. The pointer returned by
 /// [`into_ptr`](Self::into_ptr)/[`as_ptr`](Self::as_ptr) must be aligned to 4 and not be null
 /// unless [`NULLABLE`](Self::NULLABLE) is set to true.
 ///
@@ -20,7 +20,7 @@ use crate::{atomic::ArcPtrBorrow, domain::Domain, NULL};
 /// reference. In particular, the trait cannot be implemented by both strong `Arc` and `Weak`
 /// references if they both return the same pointer. On the other hand, wrappers like `Option<Arc>`
 /// or `Pin<Arc>` can coexist with `Arc`.
-pub unsafe trait ArcPtr: Clone {
+pub unsafe trait ArcPtr: Clone + Send + Sync {
     /// Whether this pointer type may be null.
     const NULLABLE: bool = false;
     /// Constructs an Arc pointer from a raw pointer.
@@ -42,7 +42,7 @@ pub unsafe trait ArcPtr: Clone {
 /// Type-erased drop function of an [`ArcPtr`] type.
 ///
 /// There is an interleaving where a pointer loaded by an `AtomicArc` can be upgraded by another
-/// `AtomicArc`, while the `Arc` has been reallocated in between, with possibly a different type,
+/// `AtomicArc`, while the Arc has been reallocated in between, with possibly a different type,
 /// or mutably borrowed.
 ///
 /// As a consequence, the loaded pointer cannot be used for a borrow, and must be dropped. As its
@@ -56,7 +56,9 @@ pub(crate) struct DropVTable {
 
 pub(crate) trait ArcPtrExt: ArcPtr {
     const DROP_VTABLE: &'static DropVTable = &DropVTable {
-        drop: |ptr| drop(unsafe { Self::from_ptr(ptr) }),
+        drop: |ptr| {
+            drop(unsafe { Self::from_ptr(ptr) });
+        },
     };
 
     /// Clones the Arc and tries transferring the new reference ownership with the given operation.
@@ -107,23 +109,23 @@ unsafe impl<A: ArcPtr + Deref> ArcPtr for Pin<A> {
 }
 
 #[cfg(all(target_has_atomic = "ptr", not(target_pointer_width = "16")))]
-unsafe impl<T> ArcPtr for Arc<T> {
+unsafe impl<T: Send + Sync> ArcPtr for StdArc<T> {
     #[inline(always)]
     unsafe fn from_ptr(ptr: *mut ()) -> Self {
-        unsafe { Arc::from_raw(ptr.cast()) }
+        unsafe { StdArc::from_raw(ptr.cast()) }
     }
     #[inline(always)]
     fn into_ptr(arc: Self) -> *mut () {
-        Arc::into_raw(arc).cast_mut().cast()
+        StdArc::into_raw(arc).cast_mut().cast()
     }
     #[inline(always)]
     fn as_ptr(arc: &Self) -> *mut () {
-        Arc::as_ptr(arc).cast_mut().cast()
+        StdArc::as_ptr(arc).cast_mut().cast()
     }
 }
 
 #[cfg(loom)]
-unsafe impl<T> ArcPtr for loom::sync::Arc<T> {
+unsafe impl<T: Send + Sync> ArcPtr for loom::sync::Arc<T> {
     #[inline(always)]
     unsafe fn from_ptr(ptr: *mut ()) -> Self {
         unsafe { loom::sync::Arc::from_raw(ptr.cast()) }
@@ -139,10 +141,10 @@ unsafe impl<T> ArcPtr for loom::sync::Arc<T> {
 }
 
 #[cfg(loom)]
-unsafe impl<T> NonNullArcPtr for loom::sync::Arc<T> {}
+unsafe impl<T: Send + Sync> NonNullArcPtr for loom::sync::Arc<T> {}
 
 #[cfg(all(feature = "portable-atomic-util", not(target_pointer_width = "16")))]
-unsafe impl<T> ArcPtr for portable_atomic_util::Arc<T> {
+unsafe impl<T: Send + Sync> ArcPtr for portable_atomic_util::Arc<T> {
     #[inline(always)]
     unsafe fn from_ptr(ptr: *mut ()) -> Self {
         unsafe { portable_atomic_util::Arc::from_raw(ptr.cast()) }
@@ -158,7 +160,7 @@ unsafe impl<T> ArcPtr for portable_atomic_util::Arc<T> {
 }
 
 #[cfg(all(feature = "triomphe", not(target_pointer_width = "16")))]
-unsafe impl<T> ArcPtr for triomphe::Arc<T> {
+unsafe impl<T: Send + Sync> ArcPtr for triomphe::Arc<T> {
     #[inline(always)]
     unsafe fn from_ptr(ptr: *mut ()) -> Self {
         unsafe { triomphe::Arc::from_raw(ptr.cast()) }
@@ -183,18 +185,19 @@ pub unsafe trait NonNullArcPtr: ArcPtr {}
 unsafe impl<A: NonNullArcPtr + Deref> NonNullArcPtr for Pin<A> {}
 
 #[cfg(target_has_atomic = "ptr")]
-unsafe impl<T> NonNullArcPtr for Arc<T> {}
+unsafe impl<T: Send + Sync> NonNullArcPtr for StdArc<T> {}
 
 #[cfg(all(feature = "portable-atomic-util", not(target_pointer_width = "16")))]
-unsafe impl<T> NonNullArcPtr for portable_atomic_util::Arc<T> {}
+unsafe impl<T: Send + Sync> NonNullArcPtr for portable_atomic_util::Arc<T> {}
 
 #[cfg(all(feature = "triomphe", not(target_pointer_width = "16")))]
-unsafe impl<T> NonNullArcPtr for triomphe::Arc<T> {}
+unsafe impl<T: Send + Sync> NonNullArcPtr for triomphe::Arc<T> {}
 
+// TODO
 /// A reference to an [`ArcPtr`].
 ///
 /// This trait exists to allow `Option<&A>` to be used when `&Option<A>` would be expected,
-/// e.g. [`AtomicArc::compare_exchange`](crate::AtomicArc::compare_exchange).
+/// e.g. [`AtomicArc::compare_exchange`](crate::atomic::AtomicArcPtr::compare_exchange).
 pub trait ArcRef<A: ArcPtr> {
     /// Returns a pointer of the referenced [`ArcPtr`].
     #[allow(clippy::wrong_self_convention)]

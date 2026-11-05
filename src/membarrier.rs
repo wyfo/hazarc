@@ -5,16 +5,17 @@
 //! Its support check, executed at load time, is replaced by `AsymmetricBarriers::init`, called in
 //! `AtomicArc` constructors.
 
+// TODO
 /// Process-wide memory barriers, with compiler fences as light barriers.
 ///
 /// Loads' critical path only executes compiler fences instead of memory barriers/atomic RMW
-/// operations, at the cost of a process-wide memory barrier in writes, e.g. a `membarrier` system
-/// call on Linux. It makes loads faster, but writes significantly costlier, impacting all the
-/// program's threads. Operations are also no longer sequentially consistent, see
-/// [memory ordering](crate#memory-ordering).
+/// operations, at the cost of a process-wide memory barrier in reclamation, e.g. a `membarrier`
+/// system call on Linux. It makes loads faster, but reclamation significantly costlier, impacting
+/// all the program's threads. Operations are also no longer sequentially consistent, see
+/// [memory ordering](crate#synchronization-and-memory-ordering).
 ///
 /// It should not be used in combination with [`Cache`](crate::Cache), as its loads don't use any
-/// barrier as long as the `AtomicArc` is not updated, while writes still pay for the
+/// barrier as long as the `AtomicArc` is not updated, while reclamations still pay for the
 /// process-wide memory barrier.
 ///
 /// # Compatibility
@@ -29,8 +30,8 @@
 /// If the `membarrier` system call is not available, barriers fall back to `fence(SeqCst)`, except
 /// on x86 Linux/Android with the `mprotect` fallback. Selecting the fallback at runtime adds a
 /// `Relaxed` atomic check to the loads' critical path (except on x86 Linux/Android), unless
-/// compiled with `--cfg hazarc_assume_membarrier`, in which case writes panic if `membarrier` is
-/// not available.
+/// compiled with `--cfg hazarc_assume_membarrier`, in which case reclamations panic if
+/// `membarrier` is not available.
 ///
 /// On ARM, process-wide memory barriers are only used on AArch64 with `rcpc` target feature
 /// (enabled by default on macOS/iOS).
@@ -46,8 +47,6 @@
 #[derive(Debug)]
 pub struct Membarrier;
 
-// SAFETY: a process-wide memory barrier synchronizes with compiler fences; with miri/loom, both
-// barriers are `fence(SeqCst)`
 // Platforms providing a process-wide memory barrier, possibly not supported at runtime, e.g.
 // missing `membarrier` system call on old FreeBSD kernels, in which case barriers fall back to
 // `fence(SeqCst)`.
@@ -65,6 +64,8 @@ pub struct Membarrier;
     not(target_arch = "arm"),
     any(not(target_arch = "aarch64"), target_feature = "rcpc"),
 ))]
+// SAFETY: a process-wide memory barrier synchronizes with compiler fences; with miri/loom, both
+// barriers are `fence(SeqCst)`
 unsafe impl crate::domain::AsymmetricBarriers for Membarrier {
     /// Initializes the process-wide memory barrier if needed. Before this call, light barrier may
     /// default to `fence(SeqCst)` if support is not assumed.
@@ -163,6 +164,19 @@ impl crate::domain::private::Synchronization for Membarrier {
         unreachable!("no barriers")
     }
 }
+
+#[cfg(not(all(
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "windows",
+        target_vendor = "apple"
+    ),
+    not(target_arch = "arm"),
+    any(not(target_arch = "aarch64"), target_feature = "rcpc"),
+)))]
+impl crate::domain::Synchronization for Membarrier {}
 
 #[cfg(all(
     any(target_os = "linux", target_os = "android", target_os = "freebsd"),

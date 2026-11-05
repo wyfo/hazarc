@@ -4,6 +4,9 @@ pub(crate) use core::sync;
 #[cfg(loom)]
 pub(crate) use loom::sync;
 
+#[allow(unused_imports)]
+use crate::msrv::ptr;
+
 #[cfg(all(feature = "portable-atomic", not(loom)))]
 pub(crate) mod sync {
     pub(crate) use portable_atomic as atomic;

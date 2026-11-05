@@ -3,12 +3,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::{
     arc::ArcPtr,
     atomic::{ArcPtrBorrow, AtomicArcPtr, AtomicArcRef},
-    domain::Domain,
-    write_policy::WritePolicy,
+    domain::{Domain, Reclaimable},
     Cache,
 };
 
-impl<A: ArcPtr + Serialize, D: Domain, W: WritePolicy> Serialize for AtomicArcPtr<A, D, W> {
+impl<A: ArcPtr + Serialize, D: Domain> Serialize for AtomicArcPtr<A, D> {
     fn serialize<Ser: Serializer>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error> {
         self.load().serialize(serializer)
     }
@@ -26,8 +25,9 @@ impl<A: AtomicArcRef + Serialize> Serialize for Cache<A> {
     }
 }
 
-impl<'de, A: ArcPtr + Deserialize<'de>, D: Domain, W: WritePolicy> Deserialize<'de>
-    for AtomicArcPtr<A, D, W>
+impl<'de, A: ArcPtr + Deserialize<'de>, D: Domain> Deserialize<'de> for AtomicArcPtr<A, D>
+where
+    A: Reclaimable<D::Reclamation>,
 {
     fn deserialize<De: Deserializer<'de>>(deserializer: De) -> Result<Self, De::Error> {
         Ok(Self::new(A::deserialize(deserializer)?))
