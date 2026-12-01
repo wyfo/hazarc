@@ -27,7 +27,8 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        features: ["", --features=domain-gc]
+        # TODO: `domain-gc` disabled, to be removed, see `IDEAS.md`
+        features: [""]
     steps:
       - uses: actions/checkout@v6
       - name: update toolchain
@@ -70,8 +71,6 @@ jobs:
         config:
           - name: default
             args: "-- $(python3 .github/scripts/threaded_tests.py)"
-          - name: domain-gc
-            args: "--features=domain-gc -- gc_concurrent_write:: drop_atomic_arc_concurrent_borrow_drop::"
           # Non-x86 code path without asymmetric barriers, i.e. the SeqCst fence of the writer's
           # scan, so `dm!` and `dim!` domains are skipped
           - name: aarch64

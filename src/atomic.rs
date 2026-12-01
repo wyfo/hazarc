@@ -1074,12 +1074,6 @@ unsafe impl<A: StableAtomicArcRefBase + ?Sized> StableAtomicArcRefBase for StdAr
 #[cfg(loom)]
 unsafe impl<A: StableAtomicArcRefBase + ?Sized> StableAtomicArcRefBase for loom::sync::Arc<A> {}
 // SAFETY: trivial
-#[cfg(all(feature = "portable-atomic-util", not(target_pointer_width = "16")))]
-unsafe impl<A: StableAtomicArcRefBase + ?Sized> StableAtomicArcRefBase
-    for portable_atomic_util::Arc<A>
-{
-}
-// SAFETY: trivial
 #[cfg(all(feature = "triomphe", not(target_pointer_width = "16")))]
 unsafe impl<A: StableAtomicArcRefBase + ?Sized> StableAtomicArcRefBase for triomphe::Arc<A> {}
 
@@ -1142,8 +1136,6 @@ stable_atomic_arc_ref_smart_pointer!(
     StdArc<A>,
     #[cfg(loom)]
     loom::sync::Arc<A>,
-    #[cfg(all(feature = "portable-atomic-util", not(target_pointer_width = "16")))]
-    portable_atomic_util::Arc<A>,
     #[cfg(all(feature = "triomphe", not(target_pointer_width = "16")))]
     triomphe::Arc<A>,
 );

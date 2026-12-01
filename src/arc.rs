@@ -143,22 +143,6 @@ unsafe impl<T: Send + Sync> ArcPtr for loom::sync::Arc<T> {
 #[cfg(loom)]
 unsafe impl<T: Send + Sync> NonNullArcPtr for loom::sync::Arc<T> {}
 
-#[cfg(all(feature = "portable-atomic-util", not(target_pointer_width = "16")))]
-unsafe impl<T: Send + Sync> ArcPtr for portable_atomic_util::Arc<T> {
-    #[inline(always)]
-    unsafe fn from_ptr(ptr: *mut ()) -> Self {
-        unsafe { portable_atomic_util::Arc::from_raw(ptr.cast()) }
-    }
-    #[inline(always)]
-    fn into_ptr(arc: Self) -> *mut () {
-        portable_atomic_util::Arc::into_raw(arc).cast_mut().cast()
-    }
-    #[inline(always)]
-    fn as_ptr(arc: &Self) -> *mut () {
-        portable_atomic_util::Arc::as_ptr(arc).cast_mut().cast()
-    }
-}
-
 #[cfg(all(feature = "triomphe", not(target_pointer_width = "16")))]
 unsafe impl<T: Send + Sync> ArcPtr for triomphe::Arc<T> {
     #[inline(always)]
@@ -186,9 +170,6 @@ unsafe impl<A: NonNullArcPtr + Deref> NonNullArcPtr for Pin<A> {}
 
 #[cfg(target_has_atomic = "ptr")]
 unsafe impl<T: Send + Sync> NonNullArcPtr for StdArc<T> {}
-
-#[cfg(all(feature = "portable-atomic-util", not(target_pointer_width = "16")))]
-unsafe impl<T: Send + Sync> NonNullArcPtr for portable_atomic_util::Arc<T> {}
 
 #[cfg(all(feature = "triomphe", not(target_pointer_width = "16")))]
 unsafe impl<T: Send + Sync> NonNullArcPtr for triomphe::Arc<T> {}

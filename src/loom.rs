@@ -1,4 +1,4 @@
-#[cfg(not(any(loom, feature = "portable-atomic")))]
+#[cfg(not(loom))]
 pub(crate) use core::sync;
 
 #[cfg(loom)]
@@ -6,11 +6,6 @@ pub(crate) use loom::sync;
 
 #[allow(unused_imports)]
 use crate::msrv::ptr;
-
-#[cfg(all(feature = "portable-atomic", not(loom)))]
-pub(crate) mod sync {
-    pub(crate) use portable_atomic as atomic;
-}
 
 pub(crate) trait AtomicPtrExt<T> {
     fn load_mut(&mut self) -> *mut T;

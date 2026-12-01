@@ -43,7 +43,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        features: [--no-default-features, "--features pthread-domain,domain-gc,serde,portable-atomic,portable-atomic-util"]
+        features: [--no-default-features, "--no-default-features --features pthread-domain,serde"]
     steps:
       - uses: actions/checkout@v6
       - name: install toolchains
@@ -58,24 +58,6 @@ jobs:
           CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
       - name: check
         run: cargo hack check --rust-version --no-dev-deps --lib --profile test ${{ matrix.features }}
-
-  thumbv6m:
-    needs: test
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        features: [portable-atomic, "portable-atomic,portable-atomic-util,domain-gc"]
-    steps:
-      - uses: actions/checkout@v6
-      - name: update toolchain
-        run: rustup update stable && rustup default stable && rustup target add thumbv6m-none-eabi
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: thumbv6m-${{ matrix.features }}
-      - name: clippy
-        run: cargo clippy --lib --target thumbv6m-none-eabi --no-default-features --features ${{ matrix.features }} -- -D warnings
-        env:
-          RUSTFLAGS: --cfg portable_atomic_unsafe_assume_single_core
 
   # Compilation of the platform-specific code, e.g. process-wide memory barriers
   cross-platform:
@@ -112,7 +94,7 @@ jobs:
         with:
           key: cross-platform-${{ matrix.target }}-${{ matrix.rcpc }}
       - name: clippy
-        run: cargo clippy --target ${{ matrix.target }} --features membarrier,domain-gc --all-targets -- -D warnings
+        run: cargo clippy --target ${{ matrix.target }} --features membarrier --all-targets -- -D warnings
         env:
           RUSTFLAGS: ${{ matrix.rcpc && '-C target-feature=+rcpc' || '' }}
 
@@ -121,7 +103,8 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        features: ["", --features=domain-gc]
+        # TODO: `domain-gc` disabled, to be removed, see `IDEAS.md`
+        features: [""]
     steps:
       - uses: actions/checkout@v6
       - name: update toolchain
@@ -149,7 +132,8 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        args: ["", --features=domain-gc, --target aarch64-unknown-linux-gnu]
+        # TODO: `domain-gc` disabled, to be removed, see `IDEAS.md`
+        args: ["", --target aarch64-unknown-linux-gnu]
     steps:
       - uses: actions/checkout@v6
       - name: install miri

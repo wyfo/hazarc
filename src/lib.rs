@@ -83,9 +83,6 @@
 //! - `domain-gc`: enables automatic domain deallocation.
 //! - `membarrier`: enables `domain::Membarrier` synchronization, using process-wide memory barriers
 //!   (Linux, Android, FreeBSD, Windows and Apple platforms only; on ARM, only AArch64 with `rcpc`).
-//! - `portable-atomic`: uses [`portable-atomic`](https://docs.rs/portable-atomic) atomics instead
-//!   of `core` ones.
-//! - `portable-atomic-util`: enables [`portable_atomic_util::Arc`](https://docs.rs/portable-atomic-util/latest/portable_atomic_util/struct.Arc.html) support.
 //! - `pthread-domain`: enables the `pthread_domain!` macro for `no_std` environments using
 //!   POSIX pthread thread-local storage (Unix only).
 //! - `serde`: enables `serde` support.
