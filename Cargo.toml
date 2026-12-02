@@ -12,21 +12,22 @@ rust-version = "1.65"
 
 [features]
 default = ["default-domain"]
-default-domain = []
+default-domain = ["membarrier"]
 domain-gc = []
 membarrier = ["dep:libc", "dep:mach2", "dep:windows-sys"]
-portable-atomic = ["dep:portable-atomic"]
-portable-atomic-util = ["dep:portable-atomic-util"]
 pthread-domain = ["dep:libc"]
+thread-executor = []
+tokio-executor = ["dep:tokio"]
 serde = ["dep:serde"]
 triomphe = ["dep:triomphe"]
+tracing = ["dep:tracing"]
 
 [dependencies]
 crossbeam-utils = { version = "0.8", default-features = false }
-portable-atomic = { version = "1.3", optional = true, default-features = false, features = ["require-cas"] }
-portable-atomic-util = { version = "0.2", optional = true, features = ["alloc"] }
 serde = { version = "1", optional = true }
 triomphe = { version = "0.1", optional = true, default-features = false }
+tracing = { version = "0.1", optional = true, default-features = false, features = ["std"] }
+tokio = { version = "1", optional = true, default-features = false, features = ["rt", "sync", "time"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }
@@ -43,6 +44,7 @@ const_fn = "0.4.12"
 
 [dev-dependencies]
 arc-swap = "1.8.0"
+crossbeam-epoch = "0.9.21"
 divan = "0.1.21"
 rstest = "0.27.0"
 
@@ -52,7 +54,7 @@ bench = false
 [[bench]]
 name = "comparison"
 harness = false
-required-features = ["default-domain"]
+required-features = ["membarrier"]
 
 [lints.rust]
 missing_debug_implementations = "forbid"

@@ -92,6 +92,61 @@ impl<T> OffsetFromUnsigned<T> for *const T {
     }
 }
 
+// TODO
+// 1.99: `Box::into_non_null`/`Box::from_non_null`
+#[allow(dead_code)]
+pub(crate) trait BoxExt<T> {
+    fn into_non_null(b: Self) -> ptr::NonNull<T>;
+    unsafe fn from_non_null(ptr: ptr::NonNull<T>) -> Self;
+}
+
+impl<T> BoxExt<T> for alloc::boxed::Box<T> {
+    fn into_non_null(b: Self) -> ptr::NonNull<T> {
+        unsafe { ptr::NonNull::new_unchecked(Self::into_raw(b)) }
+    }
+    unsafe fn from_non_null(ptr: ptr::NonNull<T>) -> Self {
+        unsafe { Self::from_raw(ptr.as_ptr()) }
+    }
+}
+
+// TODO
+// 1.87: `Vec::extract_if`, for the full range only, and eager (the filter is applied at the call,
+// the extracted elements are returned in a new `Vec`); shadowed by the inherent method when
+// available
+#[allow(dead_code)]
+pub(crate) trait VecExt<T> {
+    fn extract_if<F: FnMut(&mut T) -> bool>(
+        &mut self,
+        range: core::ops::RangeFull,
+        filter: F,
+    ) -> alloc::vec::IntoIter<T>;
+}
+
+impl<T> VecExt<T> for alloc::vec::Vec<T> {
+    fn extract_if<F: FnMut(&mut T) -> bool>(
+        &mut self,
+        _: core::ops::RangeFull,
+        mut filter: F,
+    ) -> alloc::vec::IntoIter<T> {
+        let mut extracted = alloc::vec::Vec::new();
+        let mut index = 0;
+        while index < self.len() {
+            if filter(&mut self[index]) {
+                extracted.push(self.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        extracted.into_iter()
+    }
+}
+
+pub(crate) mod prelude {
+    // TODO
+    // 1.80: `size_of`/`align_of` in the prelude
+    pub(crate) use core::mem::{align_of, size_of};
+}
+
 pub(crate) mod fmt {
     pub(crate) use core::fmt::*;
 
@@ -105,6 +160,67 @@ pub(crate) mod fmt {
     impl<F: Fn(&mut Formatter<'_>) -> Result> Debug for FromFn<F> {
         fn fmt(&self, f: &mut Formatter<'_>) -> Result {
             (self.0)(f)
+        }
+    }
+}
+
+pub(crate) mod mem {
+    pub(crate) use core::mem::*;
+    use core::{
+        fmt,
+        ops::{Deref, DerefMut},
+    };
+
+    // TODO
+    // 1.100: `mem::DropGuard`
+    /// Wraps a value, passed to a function when the guard is dropped, including on unwinding.
+    pub(crate) struct DropGuard<T, F: FnOnce(T)> {
+        inner: ManuallyDrop<T>,
+        f: ManuallyDrop<F>,
+    }
+
+    #[allow(dead_code)]
+    impl<T, F: FnOnce(T)> DropGuard<T, F> {
+        pub(crate) const fn new(inner: T, f: F) -> Self {
+            Self {
+                inner: ManuallyDrop::new(inner),
+                f: ManuallyDrop::new(f),
+            }
+        }
+
+        pub(crate) fn dismiss(guard: Self) -> T {
+            let mut guard = ManuallyDrop::new(guard);
+            // SAFETY: the guard is not dropped, so its fields are taken once
+            unsafe {
+                drop(ManuallyDrop::take(&mut guard.f));
+                ManuallyDrop::take(&mut guard.inner)
+            }
+        }
+    }
+
+    impl<T, F: FnOnce(T)> Deref for DropGuard<T, F> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            &self.inner
+        }
+    }
+
+    impl<T, F: FnOnce(T)> DerefMut for DropGuard<T, F> {
+        fn deref_mut(&mut self) -> &mut T {
+            &mut self.inner
+        }
+    }
+
+    impl<T, F: FnOnce(T)> Drop for DropGuard<T, F> {
+        fn drop(&mut self) {
+            // SAFETY: the fields are only taken here
+            unsafe { ManuallyDrop::take(&mut self.f)(ManuallyDrop::take(&mut self.inner)) };
+        }
+    }
+
+    impl<T: fmt::Debug, F: FnOnce(T)> fmt::Debug for DropGuard<T, F> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Debug::fmt(&**self, f)
         }
     }
 }

@@ -1,6 +1,6 @@
 # Benchmark
 
-The following benchmark compares `hazarc` with `arc-swap`, but also with standard `RwLock<Arc<T>>`. Refer to the [code](https://github.com/wyfo/hazarc/blob/main/benches/comparison.rs) for details of the benchmarked functions. `AtomicArc` uses the default write policy, `Concurrent`; guards (`RwLockReadGuard`/`ArcBorrow`/etc.) destructors are included in the measurement.
+The following benchmark compares `hazarc` with `arc-swap`, but also with standard `RwLock<Arc<T>>`. Refer to the [code](https://github.com/wyfo/hazarc/blob/main/benches/comparison.rs) for details of the benchmarked functions. `AtomicArc` uses the default reclamation concurrency, `Concurrent`; guards (`RwLockReadGuard`/`ArcBorrow`/etc.) destructors are included in the measurement.
 
 ## Results
 

@@ -43,7 +43,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        features: [--no-default-features, "--features pthread-domain,domain-gc,serde,portable-atomic,portable-atomic-util"]
+        features: [--no-default-features, "--no-default-features --features pthread-domain,serde"]
     steps:
       - uses: actions/checkout@v6
       - name: install toolchains
@@ -58,24 +58,6 @@ jobs:
           CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
       - name: check
         run: cargo hack check --rust-version --no-dev-deps --lib --profile test ${{ matrix.features }}
-
-  thumbv6m:
-    needs: test
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        features: [portable-atomic, "portable-atomic,portable-atomic-util,domain-gc"]
-    steps:
-      - uses: actions/checkout@v6
-      - name: update toolchain
-        run: rustup update stable && rustup default stable && rustup target add thumbv6m-none-eabi
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: thumbv6m-${{ matrix.features }}
-      - name: clippy
-        run: cargo clippy --lib --target thumbv6m-none-eabi --no-default-features --features ${{ matrix.features }} -- -D warnings
-        env:
-          RUSTFLAGS: --cfg portable_atomic_unsafe_assume_single_core
 
   # Compilation of the platform-specific code, e.g. process-wide memory barriers
   cross-platform:
@@ -112,15 +94,17 @@ jobs:
         with:
           key: cross-platform-${{ matrix.target }}-${{ matrix.rcpc }}
       - name: clippy
-        run: cargo clippy --target ${{ matrix.target }} --features membarrier,domain-gc --all-targets -- -D warnings
+        run: cargo clippy --target ${{ matrix.target }} --features membarrier --all-targets -- -D warnings
         env:
           RUSTFLAGS: ${{ matrix.rcpc && '-C target-feature=+rcpc' || '' }}
-  loom:
+
+  loom-clippy:
     needs: test
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        features: ["", --features=domain-gc]
+        # TODO: `domain-gc` disabled, to be removed, see `IDEAS.md`
+        features: [""]
     steps:
       - uses: actions/checkout@v6
       - name: update toolchain
@@ -132,66 +116,24 @@ jobs:
         run: cargo clippy ${{ matrix.features }} --tests -- -D warnings
         env:
           RUSTFLAGS: "--cfg loom -C debug_assertions"
-      - name: test
-        run: cargo test --release --tests ${{ matrix.features }}
-        env:
-          RUSTFLAGS: "--cfg loom -C debug_assertions"
-          LOOM_MAX_PREEMPTIONS: 2
-      - name: test hazarc_test_generation_wrap
-        run: cargo test --release --test hazarc ${{ matrix.features }} concurrent_reads::_domain_4_dm__0_::_policy_1_Concurrent
-        env:
-          RUSTFLAGS: "--cfg loom -C debug_assertions --cfg=hazarc_test_generation_wrap"
-          LOOM_MAX_PREEMPTIONS: 2
 
-  compute-miri-seeds:
-    runs-on: ubuntu-latest
-    outputs:
-      seeds: ${{ steps.compute-seeds.outputs.seeds }}
-    steps:
-      - id: compute-seeds
-        run: python3 -c "print('seeds=' + str([f'{i}..{i+$TOTAL//$RUNNERS}' for i in range(0,$TOTAL,$TOTAL//$RUNNERS)]))" >> $GITHUB_OUTPUT
-        env:
-          TOTAL: 2048
-          RUNNERS: 16
-
-  miri:
-    needs: [test, compute-miri-seeds]
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: true
-      matrix:
-        # Seeds are useless without threads, so only threaded tests are run
-        config:
-          - name: default
-            args: "-- $(python3 .github/scripts/threaded_tests.py)"
-          - name: domain-gc
-            args: "--features=domain-gc -- gc_concurrent_write:: drop_atomic_arc_concurrent_borrow_drop::"
-          # Non-x86 code path without asymmetric barriers, i.e. the SeqCst fence of the writer's
-          # scan, so `dm!` domains are skipped
-          - name: aarch64
-            args: >-
-              --target aarch64-unknown-linux-gnu --
-              concurrent_reads:: borrow_happens_before_drop:: monotonic_loads:: seq_cst_ordering::
-              --skip _dm_
-        seeds: ${{ fromJson(needs.compute-miri-seeds.outputs.seeds) }}
-    steps:
-      - uses: actions/checkout@v6
-      - name: install miri
-        run: rustup install nightly && rustup +nightly component add miri
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: miri-${{ matrix.config.name }}
-      - name: miri
-        run: cargo +nightly miri test --test hazarc ${{ matrix.config.args }}
-        env:
-          MIRIFLAGS: -Zmiri-many-seeds=${{ matrix.seeds }}
+  # Lightweight parameters, so PRs are not blocked for too long; see `nightly.yml` for the thorough
+  # ones.
+  concurrency:
+    needs: test
+    uses: ./.github/workflows/concurrency.yml
+    with:
+      miri-seeds: 256
+      miri-runners: 8
+      loom-preemptions: 2
 
   miri-no-seed:
     needs: test
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        args: ["", --features=domain-gc, --target aarch64-unknown-linux-gnu]
+        # TODO: `domain-gc` disabled, to be removed, see `IDEAS.md`
+        args: ["", --target aarch64-unknown-linux-gnu]
     steps:
       - uses: actions/checkout@v6
       - name: install miri

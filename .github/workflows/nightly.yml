@@ -1,0 +1,30 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+jobs:
+  # Skips the scheduled run if a previous run already succeeded on the same content
+  skip-check:
+    runs-on: ubuntu-latest
+    outputs:
+      should_skip: ${{ steps.skip-check.outputs.should_skip }}
+    steps:
+      - id: skip-check
+        uses: fkirc/skip-duplicate-actions@v5
+        with:
+          # Scheduled runs are never skipped by default
+          do_not_skip: '["workflow_dispatch"]'
+
+  concurrency:
+    needs: skip-check
+    if: needs.skip-check.outputs.should_skip != 'true'
+    uses: ./.github/workflows/concurrency.yml
+    with:
+      miri-seeds: 2048
+      miri-runners: 16
+      # Default rate, and a higher one exploring more interleavings per execution
+      miri-preemption-rates: '["0.01", "0.1"]'
+      loom-preemptions: 3
