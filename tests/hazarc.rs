@@ -642,8 +642,9 @@ fn reused_slot_borrow_happens_before_drop<D: ModelDomain>(
     });
 }
 
-/// With `domain-gc`, the borrow's node may be deallocated right after its slot is reset, while the
-/// guard drop still holds a reference to the slot.
+// TODO
+/// The drop of an `AtomicArc` concurrent with the drop of a borrow of its Arc, in another thread
+/// than the one which loaded it.
 #[rstest]
 fn drop_atomic_arc_concurrent_borrow_drop<D: ModelDomain>(
     #[values(d!(1), dm!(1), di!(1), dim!(1))] _domain: D,
@@ -842,28 +843,6 @@ fn unvalidated_transferred_borrow<D: ModelDomain<Reclamation = Immediate>>(
                 }
             });
             s.spawn(|| drop(a.load()));
-        });
-    });
-}
-
-/// The domain GC, triggered by the release of the reader's node at the end of its thread, must
-/// not deallocate the nodes while the writer traverses them.
-#[cfg(feature = "domain-gc")]
-#[rstest]
-fn gc_concurrent_write<D: ModelDomain>(
-    #[values(d!(1), dm!(1), di!(1), dim!(1))] _domain: D,
-    #[values(false, true)] retire_static: bool,
-) where
-    Arc<usize>: Reclaimable<D::Reclamation>,
-{
-    skip_unsupported_immediate!(D, retire_static);
-    model::<D>(move || {
-        let atomic_arc = StdArc::new(AtomicArc::<usize, D>::new(Arc::new(0)));
-        thread::scope(|s| {
-            s.spawn(|| drop(atomic_arc.load()));
-            s.spawn_reclaimed::<D, _>(|| {
-                atomic_arc.store2(Arc::new(1), retire_static);
-            });
         });
     });
 }

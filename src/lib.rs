@@ -80,7 +80,6 @@
 //!
 //! - `default-domain` *(enabled by default)*: provides a default domain parameter to [`AtomicArc`]
 //!   using standard thread-local storage.
-//! - `domain-gc`: enables automatic domain deallocation.
 //! - `membarrier`: enables `domain::Membarrier` synchronization, using process-wide memory barriers
 //!   (Linux, Android, FreeBSD, Windows and Apple platforms only; on ARM, only AArch64 with `rcpc`).
 //! - `pthread-domain`: enables the `pthread_domain!` macro for `no_std` environments using

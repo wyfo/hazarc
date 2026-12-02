@@ -392,7 +392,7 @@ impl RetiredRingHeader {
     // TODO
     /// Returns whether the ring has no entry to handle.
     ///
-    /// Only meaningful without owner nor reclamation, e.g. for the `domain-gc` deallocation.
+    /// Only meaningful without owner nor reclamation, e.g. at the list's deallocation.
     pub(crate) fn is_empty(&self) -> bool {
         self.head.load(Relaxed) == self.tail.load(Relaxed)
     }
@@ -898,13 +898,8 @@ impl<D: Domain> RetiredList<D> {
     /// Acquires the rings of the nodes, scans the domain's slots, drops the Arcs which are not
     /// borrowed, and keeps the others with the remaining Arcs.
     pub(crate) fn reclaim(&self) -> ReclamationResult {
-        // TODO
-        // The node iterator is kept alive until the end, so the nodes are not deallocated by the GC
-        // before the acquired rings are released (declared before them, so dropped after), nor
-        // the slots of the pending loads before they are helped or invalidated.
-        let mut nodes = D::static_list().nodes();
         let mut acquired = Vec::new();
-        for node in nodes.by_ref() {
+        for node in D::static_list().nodes() {
             if let Some(ring) = acquire_ring(node) {
                 acquired.push(ring);
             }

@@ -36,11 +36,6 @@
 //! memory leak, as the number of threads is normally bounded, and the memory allocations are indeed
 //! still reachable.
 //!
-//! However, if memory reclamation matters, an experimental `domain-gc` feature can be enabled to
-//! provide automatic domain deallocation, at the cost of some overhead in reclamation. The
-//! deallocation is best-effort; it should happen in normal cases but some non-trivial concurrent
-//! workflows can theoretically prevent it.
-//!
 //! With a deferred reclamation, each node also holds a ring of the Arcs retired by its thread,
 //! which are dropped by their reclamation, or by the list's deallocation.
 
@@ -77,8 +72,6 @@ use crate::{
 /// Default number of borrow slots of [`domain!`](crate::domain!) and `pthread_domain!` macros.
 pub const DEFAULT_BORROW_SLOT_COUNT: usize = 32;
 
-#[cfg(feature = "domain-gc")]
-const GC_FLAG: usize = 1;
 const IN_USE: usize = 1;
 
 macro_rules! node_field {
@@ -500,8 +493,6 @@ pub(crate) mod private {
 /// See [`module`](self) documentation.
 pub struct DomainList<D: Domain> {
     head: AtomicPtr<DomainNode<D>>,
-    #[cfg(feature = "domain-gc")]
-    active_nodes_and_reclamations: AtomicUsize,
     // TODO
     /// Number of ongoing synchronized reclamations, which may upgrade borrows; only used with
     /// asymmetric barriers and immediate reclamation.
@@ -527,8 +518,6 @@ impl<D: Domain> DomainList<D> {
     pub const fn new() -> Self {
         Self {
             head: AtomicPtr::new(NULL.cast()),
-            #[cfg(feature = "domain-gc")]
-            active_nodes_and_reclamations: AtomicUsize::new(0),
             ongoing_reclamations: AtomicUsize::new(0),
             retired: RetiredList::new(),
             reclamation: <D::Reclamation as private::Reclamation>::NEW,
@@ -565,12 +554,12 @@ impl<D: Domain> DomainList<D> {
         })
     }
 
-    pub(crate) fn nodes(&self) -> Nodes<'_, D> {
-        let guard = ListAccessGuard::new(self);
-        Nodes {
-            next: guard.head(),
-            _guard: guard,
-        }
+    fn head(&self) -> Option<DomainNodeRef<D>> {
+        unsafe { DomainNodeRef::new(self.head.load(SeqCst)) }
+    }
+
+    pub(crate) fn nodes(&self) -> Nodes<D> {
+        Nodes { next: self.head() }
     }
 
     pub(crate) fn nodes_or_allocate(&self) -> impl Iterator<Item = DomainNodeRef<D>> + '_ {
@@ -582,14 +571,13 @@ impl<D: Domain> DomainList<D> {
                 }
             }
         }
-        let guard = ListAccessGuard::new(self);
         let mut node = None::<DomainNodeRef<D>>;
         let mut allocated_node = AllocatedNode(None);
         iter::from_fn(move || {
             // https://github.com/rust-lang/rust/issues/108808#issuecomment-3844459281
             let _ = &allocated_node; // CAPTURE THE FULL STRUCT!
             let node_ptr = node.map_or(&self.head, |n| node_field!(n.next));
-            node = node.map_or_else(|| guard.head(), |n| n.next());
+            node = node.map_or_else(|| self.head(), |n| n.next());
             if node.is_none() {
                 let new_node =
                     (allocated_node.0).get_or_insert_with(|| DomainNodeRef::<D>::allocate());
@@ -627,7 +615,6 @@ impl<D: Domain> DomainList<D> {
     pub fn acquire_node(&self) -> DomainNodeRef<D> {
         for node in self.nodes_or_allocate() {
             if node.try_acquire() {
-                core::mem::forget(ListAccessGuard::new(self));
                 return node;
             }
         }
@@ -642,7 +629,6 @@ impl<D: Domain> DomainList<D> {
     pub unsafe fn release_node(&self, node: DomainNodeRef<D>) {
         // SAFETY: same contract
         unsafe { node.release() };
-        drop(ListAccessGuard(self));
     }
 
     /// Deallocates the list.
@@ -651,8 +637,6 @@ impl<D: Domain> DomainList<D> {
     ///
     /// All list's nodes must have been released, and no reclamation must be ongoing.
     pub unsafe fn deallocate(&self) {
-        #[cfg(feature = "domain-gc")]
-        debug_assert_eq!(self.active_nodes_and_reclamations.load(SeqCst), 0);
         // TODO
         // All the nodes being released, the retired Arcs are no longer borrowed. A retire by their
         // drops acquires a node for the current thread, released before the deallocation.
@@ -720,104 +704,18 @@ impl<D: Domain> fmt::Debug for DomainList<D> {
 }
 
 // TODO
-/// Iterator over the nodes of a list, which are not deallocated while it is alive, see
-/// [`ListAccessGuard`].
-pub(crate) struct Nodes<'a, D: Domain> {
+/// Iterator over the nodes of a list.
+pub(crate) struct Nodes<D: Domain> {
     next: Option<DomainNodeRef<D>>,
-    _guard: ListAccessGuard<'a, D>,
 }
 
-impl<D: Domain> Iterator for Nodes<'_, D> {
+impl<D: Domain> Iterator for Nodes<D> {
     type Item = DomainNodeRef<D>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let node = self.next?;
         self.next = node.next();
         Some(node)
-    }
-}
-
-struct ListAccessGuard<'a, D: Domain>(&'a DomainList<D>);
-
-impl<'a, D: Domain> ListAccessGuard<'a, D> {
-    fn new(list: &'a DomainList<D>) -> Self {
-        #[cfg(feature = "domain-gc")]
-        let active = (list.active_nodes_and_reclamations).fetch_add(1 << GC_FLAG, SeqCst);
-        // Loom doesn't support SeqCst operations, so the Dekker with the GC, between this
-        // increment and the head load, needs an explicit fence
-        #[cfg(all(feature = "domain-gc", loom))]
-        crate::loom::sync::atomic::fence(SeqCst);
-        #[cfg(feature = "domain-gc")]
-        abort_before_overflow!(active, "too many active nodes and reclamations");
-        Self(list)
-    }
-
-    fn head(&self) -> Option<DomainNodeRef<D>> {
-        #[cfg_attr(not(feature = "domain-gc"), allow(unused_mut))]
-        let mut head = self.0.head.load(SeqCst);
-        #[cfg(feature = "domain-gc")]
-        if head.has_flag(GC_FLAG) {
-            let new_head = head.without_flag(GC_FLAG);
-            match self.0.head.compare_exchange(head, new_head, SeqCst, SeqCst) {
-                Ok(_) => head = new_head,
-                Err(h) => head = h,
-            }
-            debug_assert!(!head.has_flag(GC_FLAG));
-        }
-        unsafe { DomainNodeRef::new(head) }
-    }
-}
-
-impl<D: Domain> Drop for ListAccessGuard<'_, D> {
-    fn drop(&mut self) {
-        // TODO
-        // The last active guard reclaims the retired Arcs before the GC, as the rings must be empty
-        // for the deallocation: while still counted, so the guards of the reclamations don't
-        // trigger a nested GC. A retire by the drops acquires a node, which then prevents the GC
-        // until its release.
-        #[cfg(feature = "domain-gc")]
-        if D::DEFERRED && self.0.active_nodes_and_reclamations.load(SeqCst) == 1 << GC_FLAG {
-            while self.0.reclaim_impl().reclaimed > 0 {}
-        }
-        #[cfg(feature = "domain-gc")]
-        if (self.0.active_nodes_and_reclamations).fetch_sub(1 << GC_FLAG, SeqCst) == 1 << GC_FLAG {
-            if (self.0.active_nodes_and_reclamations)
-                .compare_exchange(0, GC_FLAG, SeqCst, SeqCst)
-                .is_err()
-            {
-                return;
-            }
-            let head_ptr = self.0.head.load(SeqCst);
-            let gc_head_ptr = head_ptr.with_flag(GC_FLAG);
-            let head = unsafe { DomainNodeRef::<D>::new(head_ptr) };
-            if head.is_some() {
-                self.0.head.store(gc_head_ptr, SeqCst);
-                // Loom doesn't support SeqCst operations, see `ListAccessGuard::new`
-                #[cfg(loom)]
-                crate::loom::sync::atomic::fence(SeqCst);
-                // TODO
-                // The retired Arcs of the rings must have been reclaimed, see above
-                if self.0.active_nodes_and_reclamations.load(SeqCst) == GC_FLAG
-                    && iter::successors(head, |&node| node.next()).all(|n| {
-                        !n.has_retired() && n.borrow_slots().all(|s| s.load(Acquire).is_null())
-                    })
-                    && (self.0.head)
-                        .compare_exchange(gc_head_ptr, NULL.cast(), SeqCst, Relaxed)
-                        .is_ok()
-                {
-                    let mut head = unsafe { DomainNodeRef::<D>::new(head_ptr) };
-                    while let Some(node) = head {
-                        head = node.next();
-                        unsafe { node.deallocate() };
-                    }
-                } else {
-                    self.0.head.store(head_ptr, SeqCst);
-                }
-            }
-            self.0
-                .active_nodes_and_reclamations
-                .fetch_and(!GC_FLAG, SeqCst);
-        }
     }
 }
 
@@ -1120,7 +1018,7 @@ impl<D: Domain> DomainNodeRef<D> {
 
     // TODO
     /// Returns whether the node's ring has retired Arcs to reclaim; only without owner nor
-    /// reclamation, e.g. for the `domain-gc` deallocation, see [`RetiredRingHeader::is_empty`].
+    /// reclamation, e.g. at the list's deallocation, see [`RetiredRingHeader::is_empty`].
     pub(crate) fn has_retired(self) -> bool {
         let ring = self
             .retired_ring()
@@ -1525,11 +1423,7 @@ macro_rules! __pthread_domain {
 
 #[cfg(all(test, not(loom)))]
 mod tests {
-    use crate::domain::{Domain, ListAccessGuard};
-    #[cfg(feature = "domain-gc")]
-    use crate::utils::NULL;
-    #[cfg(feature = "domain-gc")]
-    use crate::{loom::sync::atomic::Ordering::Relaxed, msrv::ptr};
+    use crate::domain::Domain;
 
     #[test]
     fn node_reuse() {
@@ -1538,7 +1432,6 @@ mod tests {
         #[cfg(not(all(feature = "pthread-domain", unix)))]
         domain!(TestDomain(slots = 2));
         let list = TestDomain::static_list();
-        let _guard = ListAccessGuard::new(list); // prevent gc
         let node1 = list.acquire_node();
         unsafe { list.release_node(node1) };
         let node2 = list.acquire_node();
@@ -1556,7 +1449,6 @@ mod tests {
         #[cfg(not(all(feature = "pthread-domain", unix)))]
         domain!(TestDomain(slots = 2));
         let list = TestDomain::static_list();
-        let _guard = ListAccessGuard::new(list); // prevent gc
         let node = list.acquire_node();
         // The acquired node is counted in the reserved ones
         list.reserve(4);
@@ -1571,36 +1463,10 @@ mod tests {
         #[cfg(not(all(feature = "pthread-domain", unix)))]
         domain!(TestDomain(slots = 2));
         let list = TestDomain::static_list();
-        let guard = ListAccessGuard::new(list); // prevent gc
         let node = list.acquire_node();
         unsafe { list.release_node(node) };
         assert_eq!(list.nodes().count(), 1);
-        drop(guard);
-        #[cfg(not(feature = "domain-gc"))]
-        unsafe {
-            list.deallocate();
-        }
-        assert_eq!(list.nodes().count(), 0);
-    }
-
-    /// A released node with a borrow must not be deallocated by the GC.
-    #[cfg(feature = "domain-gc")]
-    #[test]
-    fn no_deallocation_with_borrow() {
-        #[cfg(all(feature = "pthread-domain", unix))]
-        pthread_domain!(TestDomain(slots = 1));
-        #[cfg(not(all(feature = "pthread-domain", unix)))]
-        domain!(TestDomain(slots = 1));
-        let list = TestDomain::static_list();
-        let node = list.acquire_node();
-        let slot = node.borrow_slots().next().unwrap();
-        slot.store(ptr::without_provenance_mut(4), Relaxed);
-        // The release triggers the GC
-        unsafe { list.release_node(node) };
-        // The count triggers the GC again when its list access guard is dropped
-        assert_eq!(list.nodes().count(), 1);
-        slot.store(NULL, Relaxed);
-        unsafe { list.release_node(list.acquire_node()) };
+        unsafe { list.deallocate() };
         assert_eq!(list.nodes().count(), 0);
     }
 }

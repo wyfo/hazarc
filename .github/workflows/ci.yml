@@ -103,7 +103,6 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        # TODO: `domain-gc` disabled, to be removed, see `IDEAS.md`
         features: [""]
     steps:
       - uses: actions/checkout@v6
@@ -132,7 +131,6 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        # TODO: `domain-gc` disabled, to be removed, see `IDEAS.md`
         args: ["", --target aarch64-unknown-linux-gnu]
     steps:
       - uses: actions/checkout@v6

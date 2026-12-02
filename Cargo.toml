@@ -13,7 +13,6 @@ rust-version = "1.65"
 [features]
 default = ["default-domain"]
 default-domain = ["membarrier"]
-domain-gc = []
 membarrier = ["dep:libc", "dep:mach2", "dep:windows-sys"]
 pthread-domain = ["dep:libc"]
 thread-executor = []
