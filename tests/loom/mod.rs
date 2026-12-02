@@ -74,24 +74,50 @@ pub fn model<D: ModelDomain>(f: impl Fn() + Sync + Send + 'static) {
     }
 }
 
-/// Never frees memory, so addresses are never reused: the allocator state is not reset between
-/// loom iterations, so address reuse, e.g. a new Arc allocated at the address of a dropped one,
-/// would make the model non-deterministic.
+// TODO
+/// Delays the deallocations, so addresses are not reused within a loom iteration: the allocator
+/// state is not reset between iterations, so address reuse, e.g. a new Arc allocated at the
+/// address of a dropped one, would make the model non-deterministic. Never freeing memory saturates
+/// it, so only the last [`DELAYED`] deallocations are delayed, the window being assumed larger than
+/// the deallocations of an iteration (including the ones of the tests running concurrently).
 #[cfg(loom)]
 const _: () = {
-    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        collections::VecDeque,
+        sync::Mutex,
+    };
 
-    struct LeakingAllocator;
+    // TODO
+    /// The number of delayed deallocations.
+    const DELAYED: usize = 10000;
 
-    unsafe impl GlobalAlloc for LeakingAllocator {
+    struct DelayingAllocator(Mutex<VecDeque<(usize, Layout)>>);
+
+    unsafe impl GlobalAlloc for DelayingAllocator {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             unsafe { System.alloc(layout) }
         }
-        unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            let mut pending = self.0.lock().unwrap_or_else(|err| err.into_inner());
+            // TODO
+            // Allocated once with its full capacity, so the queue never reallocates, which would
+            // deallocate reentrantly with the lock held
+            if pending.capacity() == 0 {
+                pending.reserve_exact(DELAYED);
+            }
+            if pending.len() == DELAYED {
+                let (ptr, layout) = pending.pop_front().unwrap();
+                unsafe { System.dealloc(ptr as *mut u8, layout) };
+            }
+            // TODO
+            // `usize`, as a pointer isn't `Send`, so the static `Mutex` wouldn't be `Sync`
+            pending.push_back((ptr as usize, layout));
+        }
     }
 
     #[global_allocator]
-    static ALLOCATOR: LeakingAllocator = LeakingAllocator;
+    static ALLOCATOR: DelayingAllocator = DelayingAllocator(Mutex::new(VecDeque::new()));
 };
 
 // TODO
