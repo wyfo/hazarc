@@ -81,7 +81,7 @@ pub fn model<D: ModelDomain>(f: impl Fn() + Sync + Send + 'static) {
                     set_reserved_node: set_reserved_node::<D>,
                     unset_node: unset_node::<D>,
                     reserved: if use_reserved_nodes {
-                        std::array::from_fn(|_| D::static_list().acquire_node().into_raw().as_ptr())
+                        std::array::from_fn(|_| D::state().acquire_node().into_raw().as_ptr())
                     } else {
                         [std::ptr::null_mut(); _]
                     },
@@ -94,17 +94,17 @@ pub fn model<D: ModelDomain>(f: impl Fn() + Sync + Send + 'static) {
             let nodes = thread::THREAD_NODES.with(std::cell::Cell::take).unwrap();
             for node in (nodes.reserved.into_iter()).filter_map(std::ptr::NonNull::new) {
                 // SAFETY: acquired above, no longer used by its thread, and not released
-                unsafe { D::static_list().release_node(DomainNodeRef::from_raw(node)) };
+                unsafe { D::state().release_node(DomainNodeRef::from_raw(node)) };
             }
             // TODO
             // See above
             while D::reclaim() > 0 {}
             assert!(!D::has_retired(), "retired Arcs still borrowed");
             // TODO
-            // Loom resets its lazy statics, hence the static list, at each iteration: its nodes
+            // Loom resets its lazy statics, hence the domain state, at each iteration: its nodes
             // are deallocated, so the memory doesn't grow with the iterations.
             // SAFETY: the nodes of the model's threads are released, and nothing is reclaiming
-            unsafe { D::static_list().deallocate() };
+            unsafe { D::state().deallocate() };
             delayed_dealloc::flush();
         });
     }

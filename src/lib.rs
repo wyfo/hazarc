@@ -57,7 +57,7 @@
 //! hazarc::pthread_domain!(NoStdDomain(slots = 2));
 //! fn register_domain_cleanup() {
 //!     extern "C" fn deallocate_domain() {
-//!         unsafe { NoStdDomain::static_list().deallocate() };
+//!         unsafe { NoStdDomain::state().deallocate() };
 //!     }
 //!     unsafe { libc::atexit(deallocate_domain) };
 //! }
@@ -139,7 +139,7 @@
 //! Retired Arcs are reclaimed according to the [`DeferredReclamation`]: above a threshold of
 //! retired Arcs, in the retiring thread or by a background task, with [`ThresholdReclamation`] (the reclamation of
 //! the default domain), or as implemented by a custom one, e.g. only explicitly with
-//! [`DomainList::reclaim`]. The ones still borrowed stay retired until a further
+//! [`DomainState::reclaim`]. The ones still borrowed stay retired until a further
 //! reclamation, so a long-lived borrow delays their drop, and they accumulate if there is no
 //! reclamation.
 //!
@@ -154,7 +154,7 @@
 //! [`swap`]: atomic::AtomicArcPtr::swap
 //! [`Swapped`]: atomic::Swapped
 //! [`DomainExt::Swapped`]: domain::DomainExt::Swapped
-//! [`DomainList::reclaim`]: domain::DomainList::reclaim
+//! [`DomainState::reclaim`]: domain::DomainState::reclaim
 //!
 //! # Wait-freedom
 //!

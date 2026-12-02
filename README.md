@@ -65,7 +65,7 @@ use hazarc::{AtomicArc, domain::Domain};
 hazarc::pthread_domain!(NoStdDomain(slots = 2));
 fn register_domain_cleanup() {
     extern "C" fn deallocate_domain() {
-        unsafe { NoStdDomain::static_list().deallocate() };
+        unsafe { NoStdDomain::state().deallocate() };
     }
     unsafe { libc::atexit(deallocate_domain) };
 }

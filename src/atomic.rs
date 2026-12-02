@@ -907,7 +907,7 @@ impl<A: ArcPtr, D: Domain> Drop for ArcPtrBorrow<A, D> {
                 // The flag is reset by the next load using the slot.
                 slot.releasing().store(true, Release);
                 D::light_barrier();
-                if !D::static_list().has_ongoing_reclamations() {
+                if !D::state().has_ongoing_reclamations() {
                     let slot_ptr = slot.load(Relaxed);
                     // Release, so a load reusing the slot in another thread resets the releasing
                     // flag after it has been set.

@@ -575,7 +575,7 @@ fn reuse_slot_dropped_in_another_thread<D: ModelDomain>(
     model::<D>(|| {
         // TODO
         // Allocated before the threads, which still acquire and release them
-        D::static_list().reserve(3);
+        D::state().reserve(3);
         let atomic_arc = AtomicArc::<WriteOnDrop, D>::new(Arc::new(WriteOnDrop::new()));
         let borrow = atomic_arc.load();
         // Wrap the round-robin around, so the next load reuses the slot of `borrow`
@@ -657,7 +657,7 @@ fn drop_atomic_arc_concurrent_borrow_drop<D: ModelDomain>(
     model::<D>(|| {
         // TODO
         // Allocated before the threads, which still acquire and release them
-        D::static_list().reserve(3);
+        D::state().reserve(3);
         let atomic_arc = AtomicArc::<WriteOnDrop, D>::new(Arc::new(WriteOnDrop::new()));
         let borrow = atomic_arc.load();
         D::release_thread_local_node();
@@ -859,10 +859,10 @@ fn panic_during_write_scan() {
         sync::atomic::{AtomicUsize, Ordering::Relaxed},
     };
 
-    use hazarc::domain::{Domain, DomainList, DomainNodeRef};
+    use hazarc::domain::{Domain, DomainNodeRef, DomainState};
 
     // TODO
-    /// Isolated domain with one borrow slot, whose `static_list` panics on its second call, i.e.
+    /// Isolated domain with one borrow slot, whose `state` panics on its second call, i.e.
     /// at the beginning of the first swap scan following the first load.
     struct PanickingDomain;
     thread_local! {
@@ -872,11 +872,11 @@ fn panic_during_write_scan() {
         const BORROW_SLOT_COUNT: usize = 1;
         type Synchronization = hazarc::domain::Sequential;
         type Reclamation = hazarc::domain::Immediate;
-        fn static_list() -> &'static DomainList<Self> {
+        fn state() -> &'static DomainState<Self> {
             static CALLS: AtomicUsize = AtomicUsize::new(0);
-            static LIST: DomainList<PanickingDomain> = DomainList::new();
+            static LIST: DomainState<PanickingDomain> = DomainState::new();
             if CALLS.fetch_add(1, Relaxed) == 1 {
-                panic!("static list access");
+                panic!("domain state access");
             }
             &LIST
         }
