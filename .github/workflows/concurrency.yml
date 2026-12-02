@@ -37,13 +37,14 @@ jobs:
         with:
           key: loom-${{ matrix.features }}
       # Domains without asymmetric barriers are skipped by the model anyway, see `tests/loom`.
-      # The loom fork (tracing, ordering downgrading, `Arc::into_raw` leak fixed) is patched in
-      # here rather than depended upon, so `Cargo.toml` keeps depending on the published loom.
+      # Loom is patched with the pull request fixing the `Arc::into_raw` leak
+      # (https://github.com/tokio-rs/loom/pull/444), until it is released, so `Cargo.toml` keeps
+      # depending on the published loom.
       - name: test
         run: >-
           cargo test --release --tests ${{ matrix.features }}
-          --config 'patch.crates-io.loom.git="https://github.com/wyfo/loom.git"'
-          --config 'patch.crates-io.loom.branch="trace-downgrade"'
+          --config 'patch.crates-io.loom.git="https://github.com/tokio-rs/loom.git"'
+          --config 'patch.crates-io.loom.rev="refs/pull/444/head"'
           -- --skip _d__ --skip _di__
         env:
           RUSTFLAGS: "--cfg loom -C debug_assertions"
@@ -51,8 +52,8 @@ jobs:
       - name: test hazarc_test_generation_wrap
         run: >-
           cargo test --release --test hazarc ${{ matrix.features }}
-          --config 'patch.crates-io.loom.git="https://github.com/wyfo/loom.git"'
-          --config 'patch.crates-io.loom.branch="trace-downgrade"'
+          --config 'patch.crates-io.loom.git="https://github.com/tokio-rs/loom.git"'
+          --config 'patch.crates-io.loom.rev="refs/pull/444/head"'
           -- concurrent_loads:: --skip _d__ --skip _di__ --skip serialized
         env:
           RUSTFLAGS: "--cfg loom -C debug_assertions --cfg=hazarc_test_generation_wrap"

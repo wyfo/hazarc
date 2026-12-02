@@ -9,7 +9,7 @@ use hazarc::{
 };
 use rstest::rstest;
 
-use crate::loom::{model, thread, Arc, Cell, ModelDomain};
+use crate::loom::{model, thread, Arc, Cell, ModelDomain, USE_RESERVED_NODES};
 
 mod loom;
 
@@ -21,15 +21,11 @@ type AtomicOptionArc<T, D> = AtomicArcPtr<Option<Arc<T>>, D>;
 macro_rules! immediate_model_domain {
     ($domain:ident) => {
         impl crate::loom::ModelDomain for $domain {
-            fn store<A: ArcPtr>(atomic_arc: &AtomicArcPtr<A, Self>, arc: A) {
-                atomic_arc.store(arc);
-            }
-
-            fn store_and_retire<A: ArcPtr + Send + Sync + 'static>(
+            fn store_static<A: ArcPtr + Send + Sync + 'static>(
                 _atomic_arc: StdArc<AtomicArcPtr<A, Self>>,
                 _arc: A,
             ) {
-                unreachable!("`StoreMode::Retire` is skipped with immediate reclamation")
+                unreachable!("`retire_static` is skipped with immediate reclamation")
             }
 
             fn reclaim() -> usize {
@@ -49,12 +45,7 @@ macro_rules! immediate_model_domain {
 macro_rules! deferred_model_domain {
     ($domain:ident) => {
         impl crate::loom::ModelDomain for $domain {
-            fn store<A: ArcPtr>(atomic_arc: &AtomicArcPtr<A, Self>, arc: A) {
-                atomic_arc.store(arc);
-                <Self as DomainExt>::reclaim();
-            }
-
-            fn store_and_retire<A: ArcPtr + Send + Sync + 'static>(
+            fn store_static<A: ArcPtr + Send + Sync + 'static>(
                 atomic_arc: StdArc<AtomicArcPtr<A, Self>>,
                 arc: A,
             ) {
@@ -172,25 +163,14 @@ macro_rules! dim {
 }
 
 // TODO
-/// How an Arc is stored in an `AtomicArc`, and its previous Arc reclaimed.
-#[derive(Clone, Copy)]
-enum StoreMode {
-    // TODO
-    /// [`ModelDomain::store`], i.e. `AtomicArc::store` followed by a reclamation with deferred
-    /// reclamation (a detached retire).
-    Store,
-    // TODO
-    /// `AtomicArcPtr::swap_static`, only with deferred reclamation: otherwise, it would only
-    /// store, so the test is skipped, see [`skip_unsupported_mode!`].
-    Retire,
-}
-
-// TODO
-/// Returns from the test if the store mode is not supported by the domain.
-macro_rules! skip_unsupported_mode {
-    ($mode:expr, $domain:ty) => {
+/// Returns from the test if the domain uses immediate reclamation and at least one of the flags is
+/// set: the flags select deferred-only behaviors, e.g. `retire_static`, as
+/// `AtomicArcPtr::swap_static` doesn't exist with immediate reclamation (it would only store), see
+/// [`ArcAtomicExt::store2`], or a reclamation, which does nothing.
+macro_rules! skip_unsupported_immediate {
+    ($domain:ty $(, $flag:expr)* $(,)?) => {
         let reclamation = TypeId::of::<<$domain as Domain>::Reclamation>();
-        if matches!($mode, StoreMode::Retire)
+        if (false $(|| $flag)*)
             && [TypeId::of::<Immediate>(), TypeId::of::<Immediate<true>>()].contains(&reclamation)
         {
             return;
@@ -199,33 +179,52 @@ macro_rules! skip_unsupported_mode {
 }
 
 // TODO
-/// A writer of an `AtomicArc`.
-///
-/// On a `std::sync::Arc`, not modeled by loom, as `AtomicArcPtr::swap_static` requires a
-/// `'static` `StableAtomicArcRef`: the reference count of a modeled Arc would only add interleavings.
-struct Reclaimed<'a, A: ArcPtr, D: Domain> {
-    atomic_arc: &'a StdArc<AtomicArcPtr<A, D>>,
-    mode: StoreMode,
+/// Extension of an `AtomicArc` shared through a `std::sync::Arc`, not modeled by loom, as
+/// `AtomicArcPtr::swap_static` requires a `'static` `StableAtomicArcRef`: the reference count of a
+/// modeled Arc would only add interleavings.
+trait ArcAtomicExt<A> {
+    // TODO
+    /// Stores the Arc, with `AtomicArcPtr::swap_static` if `retire_static` (deferred reclamation
+    /// only, see [`skip_unsupported_immediate!`]), otherwise with `AtomicArc::store`; the
+    /// previous one must be reclaimed afterwards, e.g. by [`ScopeExt::spawn_reclaimed`].
+    fn store2(&self, new_arc: A, retire_static: bool);
 }
 
-impl<'a, A: ArcPtr + Send + Sync + 'static, D: ModelDomain> Reclaimed<'a, A, D> {
-    fn new(atomic_arc: &'a StdArc<AtomicArcPtr<A, D>>, mode: StoreMode) -> Self {
-        Self { atomic_arc, mode }
-    }
-
-    // TODO
-    /// Stores the Arc; with [`StoreMode::Retire`], the previous one must be reclaimed by
-    /// [`Self::reclaim`].
-    fn store(&mut self, arc: A) {
-        let atomic_arc = self.atomic_arc.clone();
-        match self.mode {
-            StoreMode::Store => D::store(&atomic_arc, arc),
-            StoreMode::Retire => D::store_and_retire(atomic_arc, arc),
+impl<A: ArcPtr + Send + Sync + 'static, D: ModelDomain> ArcAtomicExt<A>
+    for StdArc<AtomicArcPtr<A, D>>
+{
+    fn store2(&self, new_arc: A, retire_static: bool) {
+        if retire_static {
+            D::store_static(self.clone(), new_arc);
+        } else {
+            (**self).store(new_arc);
         }
     }
+}
 
-    fn reclaim(&mut self) {
-        D::reclaim();
+// TODO
+/// Extension of `thread::Scope`, implemented on its reference (`std::thread::Scope::spawn` takes
+/// `&'scope self`).
+trait ScopeExt<'scope> {
+    // TODO
+    /// Spawns a thread reclaiming the retired Arcs of `D` at the end of `f`, see
+    /// [`ModelDomain::reclaim`].
+    fn spawn_reclaimed<D: ModelDomain, T: Send + 'scope>(
+        self,
+        f: impl FnOnce() -> T + Send + 'scope,
+    ) -> thread::ScopedJoinHandle<'scope, T>;
+}
+
+impl<'scope, 'env> ScopeExt<'scope> for &'scope thread::Scope<'scope, 'env> {
+    fn spawn_reclaimed<D: ModelDomain, T: Send + 'scope>(
+        self,
+        f: impl FnOnce() -> T + Send + 'scope,
+    ) -> thread::ScopedJoinHandle<'scope, T> {
+        self.spawn(move || {
+            let result = f();
+            D::reclaim();
+            result
+        })
     }
 }
 
@@ -246,31 +245,52 @@ where
     });
 }
 
+// TODO
+/// Without reserved nodes, a load allocates its node concurrently with a store: the retire of a
+/// deferred store allocates the writer's node too, and the scan (of an immediate store, or of the
+/// reclamation) traverses the list while a node is appended.
+#[rstest]
+fn concurrent_node_allocation<D: ModelDomain>(#[values(d!(1), dm!(1), di!(1), dim!(1))] _domain: D)
+where
+    Arc<usize>: Reclaimable<D::Reclamation>,
+{
+    USE_RESERVED_NODES.with(|use_reserved| use_reserved.set(false));
+    model::<D>(|| {
+        let check_borrow = |b: &usize| assert!([0, 1].contains(b));
+        let atomic_arc = AtomicArc::<usize, D>::new(Arc::new(0));
+        thread::scope(|s| {
+            s.spawn(|| check_borrow(&atomic_arc.load()));
+            s.spawn_reclaimed::<D, _>(|| atomic_arc.store(Arc::new(1)));
+        });
+    });
+}
+
 #[rstest]
 fn concurrent_loads<D: ModelDomain>(
     #[values(
         d!(1), dm!(1), di!(1), dim!(1), di!(1, serialized), dim!(1, serialized),
     )]
     _domain: D,
-    #[values(StoreMode::Store, StoreMode::Retire)] mode: StoreMode,
+    #[values(false, true)] retire_static: bool,
+    #[values(false, true)] reclaim_between_store: bool,
 ) where
     Arc<usize>: Reclaimable<D::Reclamation>,
 {
-    skip_unsupported_mode!(mode, D);
+    skip_unsupported_immediate!(D, retire_static, reclaim_between_store);
     model::<D>(move || {
         let check_borrow = |b: &usize| assert!([0, 1, 2].contains(b));
         let atomic_arc = StdArc::new(AtomicArc::<usize, D>::new(Arc::new(0)));
         thread::scope(|s| {
             s.spawn(|| check_borrow(&atomic_arc.load()));
             s.spawn(|| check_borrow(&atomic_arc.load()));
-            s.spawn(|| {
-                let mut reclaimed = Reclaimed::new(&atomic_arc, mode);
-                reclaimed.store(Arc::new(1));
-                reclaimed.store(Arc::new(2));
-                reclaimed.reclaim();
+            s.spawn_reclaimed::<D, _>(|| {
+                atomic_arc.store2(Arc::new(1), retire_static);
+                if reclaim_between_store {
+                    D::reclaim();
+                }
+                atomic_arc.store2(Arc::new(2), retire_static);
             });
         });
-        D::reclaim();
     });
 }
 
@@ -297,7 +317,7 @@ fn concurrent_loads_other_atomic_arc<D: ModelDomain>(
                 assert_eq!(**other_borrow, 42);
                 check_borrow(&borrow2);
             });
-            s.spawn(|| D::store(&atomic_arc, Arc::new(1)));
+            s.spawn_reclaimed::<D, _>(|| atomic_arc.store(Arc::new(1)));
         });
     });
 }
@@ -322,8 +342,8 @@ fn store_same_arc<D: ModelDomain>(
                 check_borrow(&borrow);
                 check_borrow(&atomic_arc.load());
             });
-            s.spawn(|| D::store(&atomic_arc, arc.clone()));
-            s.spawn(|| D::store(&atomic_arc, Arc::new(1)));
+            s.spawn_reclaimed::<D, _>(|| atomic_arc.store(arc.clone()));
+            s.spawn_reclaimed::<D, _>(|| atomic_arc.store(Arc::new(1)));
         });
         drop(atomic_arc);
         // TODO
@@ -384,17 +404,15 @@ fn concurrent_swaps<D: ModelDomain>(
         let check_borrow = |b: &_| assert!([0, 1, 2].contains(b));
         let atomic_arc = AtomicArc::<usize, D>::new(Arc::new(0));
         thread::scope(|s| {
-            s.spawn(|| {
+            s.spawn_reclaimed::<D, _>(|| {
                 let swapped = atomic_arc.swap(Arc::new(1));
                 let swapped = swapped.borrow();
                 assert!(**swapped == 0 || **swapped == 2);
-                D::reclaim();
             });
-            s.spawn(|| {
+            s.spawn_reclaimed::<D, _>(|| {
                 let swapped = atomic_arc.swap(Arc::new(2));
                 let swapped = swapped.borrow();
                 assert!(**swapped == 0 || **swapped == 1);
-                D::reclaim();
             });
             s.spawn(|| {
                 let guard = atomic_arc.load();
@@ -422,17 +440,15 @@ fn concurrent_swaps_option<D: ModelDomain>(
         };
         let atomic_arc = AtomicOptionArc::<usize, D>::new(Some(Arc::new(0)));
         thread::scope(|s| {
-            s.spawn(|| {
+            s.spawn_reclaimed::<D, _>(|| {
                 let swapped = atomic_arc.swap(Some(Arc::new(1)));
                 let swapped = swapped.borrow();
                 assert!(swapped.as_deref() == Some(&0) || swapped.is_none());
-                D::reclaim();
             });
-            s.spawn(|| {
+            s.spawn_reclaimed::<D, _>(|| {
                 let swapped = atomic_arc.swap(None);
                 let swapped = swapped.borrow();
                 assert!(swapped.as_deref() == Some(&1) || swapped.as_deref() == Some(&0));
-                D::reclaim();
             });
             s.spawn(|| {
                 let guard = atomic_arc.load_opt();
@@ -468,7 +484,7 @@ fn drop_borrow_in_another_thread<D: ModelDomain>(
         let atomic_arc = AtomicOptionArc::<usize, D>::new(Some(Arc::new(0)));
         thread::scope(|s| {
             let borrow = s.spawn(|| atomic_arc.load());
-            s.spawn(|| D::store(&atomic_arc, None));
+            s.spawn_reclaimed::<D, _>(|| atomic_arc.store(None));
             drop(borrow.join().unwrap());
         });
     });
@@ -499,24 +515,21 @@ fn borrow_happens_before_drop<D: ModelDomain>(
         d!(1), dm!(1), di!(1), dim!(1),
     )]
     _domain: D,
-    #[values(StoreMode::Store, StoreMode::Retire)] mode: StoreMode,
+    #[values(false, true)] retire_static: bool,
 ) where
     Arc<WriteOnDrop>: Reclaimable<D::Reclamation>,
 {
-    skip_unsupported_mode!(mode, D);
+    skip_unsupported_immediate!(D, retire_static);
     model::<D>(move || {
         let atomic_arc = StdArc::new(AtomicArc::<WriteOnDrop, D>::new(Arc::new(
             WriteOnDrop::new(),
         )));
         thread::scope(|s| {
             s.spawn(|| assert_eq!(atomic_arc.load().read(), 0));
-            s.spawn(|| {
-                let mut reclaimed = Reclaimed::new(&atomic_arc, mode);
-                reclaimed.store(Arc::new(WriteOnDrop::new()));
-                reclaimed.reclaim();
+            s.spawn_reclaimed::<D, _>(|| {
+                atomic_arc.store2(Arc::new(WriteOnDrop::new()), retire_static);
             });
         });
-        D::reclaim();
     });
 }
 
@@ -544,12 +557,9 @@ fn borrow_released_after_scan_happens_before_drop<D: ModelDomain>(
                 atomic_arc.store(Arc::new(WriteOnDrop::new()));
                 atomic_arc.store(Arc::new(WriteOnDrop::new()));
             });
-            s.spawn(|| {
-                D::reclaim();
-            });
+            s.spawn(D::reclaim);
             s.spawn(|| assert_eq!(atomic_arc.load().read(), 0));
         });
-        D::reclaim();
     });
 }
 
@@ -559,7 +569,13 @@ fn reuse_slot_dropped_in_another_thread<D: ModelDomain>(
 ) where
     Arc<WriteOnDrop>: Reclaimable<D::Reclamation>,
 {
+    // TODO
+    // The node released by the main thread is reused by a spawned one
+    USE_RESERVED_NODES.with(|use_reserved| use_reserved.set(false));
     model::<D>(|| {
+        // TODO
+        // Allocated before the threads, which still acquire and release them
+        D::static_list().reserve(3);
         let atomic_arc = AtomicArc::<WriteOnDrop, D>::new(Arc::new(WriteOnDrop::new()));
         let borrow = atomic_arc.load();
         // Wrap the round-robin around, so the next load reuses the slot of `borrow`
@@ -572,7 +588,8 @@ fn reuse_slot_dropped_in_another_thread<D: ModelDomain>(
             s.spawn(move || drop(borrow));
             s.spawn(|| {
                 let borrow = atomic_arc.load();
-                D::store(&atomic_arc, Arc::new(WriteOnDrop::new()));
+                atomic_arc.store(Arc::new(WriteOnDrop::new()));
+                D::reclaim();
                 assert_eq!(borrow.read(), 0);
             });
         });
@@ -613,14 +630,14 @@ fn reused_slot_borrow_happens_before_drop<D: ModelDomain>(
             drop(other.load());
             reused.store(true, Relaxed);
         });
-        s.spawn(|| {
+        s.spawn_reclaimed::<D, _>(|| {
             wait(&reused);
             // TODO
             // store must be done in a separate thread, otherwise its fence(Acquire) would
             // synchronize with the borrow release loaded with Relaxed. With deferred reclamation,
             // the reclamation must happen in this thread too, otherwise the drop only happens at
             // the end of the scope, obviously after the borrow.
-            D::store(&atomic_arc, Arc::new(WriteOnDrop::new()));
+            atomic_arc.store(Arc::new(WriteOnDrop::new()));
         });
     });
 }
@@ -633,7 +650,13 @@ fn drop_atomic_arc_concurrent_borrow_drop<D: ModelDomain>(
 ) where
     Arc<WriteOnDrop>: Reclaimable<D::Reclamation>,
 {
+    // TODO
+    // The node released by the main thread is reused by a spawned one
+    USE_RESERVED_NODES.with(|use_reserved| use_reserved.set(false));
     model::<D>(|| {
+        // TODO
+        // Allocated before the threads, which still acquire and release them
+        D::static_list().reserve(3);
         let atomic_arc = AtomicArc::<WriteOnDrop, D>::new(Arc::new(WriteOnDrop::new()));
         let borrow = atomic_arc.load();
         D::release_thread_local_node();
@@ -683,10 +706,7 @@ fn fetch_and_add<D: ModelDomain>(
         let atomic_arc = AtomicArc::<usize, D>::new(Arc::new(0));
         thread::scope(|s| {
             for _ in 0..2 {
-                s.spawn(|| {
-                    drop(atomic_arc.update(|i| Arc::new(**i + 1)));
-                    D::reclaim();
-                });
+                s.spawn_reclaimed::<D, _>(|| drop(atomic_arc.update(|i| Arc::new(**i + 1))));
             }
         });
         assert_eq!(**atomic_arc.load(), 2);
@@ -701,24 +721,24 @@ fn fetch_and_add<D: ModelDomain>(
 #[rstest]
 fn monotonic_loads<D: ModelDomain>(
     #[values(d!(1), dm!(1), di!(1), dim!(1))] _domain: D,
-    #[values(StoreMode::Store, StoreMode::Retire)] mode: StoreMode,
+    #[values(false, true)] retire_static: bool,
+    #[values(false, true)] reclaim_between_store: bool,
 ) where
     Arc<usize>: Reclaimable<D::Reclamation>,
 {
-    skip_unsupported_mode!(mode, D);
+    skip_unsupported_immediate!(D, retire_static, reclaim_between_store);
     model::<D>(move || {
         let atomic_arc = StdArc::new(AtomicArc::<usize, D>::new(Arc::new(0)));
         thread::scope(|s| {
-            s.spawn(|| {
-                let mut reclaimed = Reclaimed::new(&atomic_arc, mode);
-                reclaimed.store(Arc::new(1));
-                reclaimed.reclaim();
+            s.spawn_reclaimed::<D, _>(|| {
+                atomic_arc.store2(Arc::new(1), retire_static);
             });
-            s.spawn(|| {
-                let mut reclaimed = Reclaimed::new(&atomic_arc, mode);
-                reclaimed.store(Arc::new(2));
-                reclaimed.store(Arc::new(3));
-                reclaimed.reclaim();
+            s.spawn_reclaimed::<D, _>(|| {
+                atomic_arc.store2(Arc::new(2), retire_static);
+                if reclaim_between_store {
+                    D::reclaim();
+                }
+                atomic_arc.store2(Arc::new(3), retire_static);
             });
             s.spawn(|| {
                 let a1 = **atomic_arc.load();
@@ -727,7 +747,6 @@ fn monotonic_loads<D: ModelDomain>(
                 assert!(a1 == **a2 || a3 != a1, "non-monotonic loads");
             });
         });
-        D::reclaim();
     });
 }
 
@@ -753,7 +772,7 @@ fn non_monotonic_loads<D: ModelDomain>(#[values(dim!(1, serialized))] domain: D)
 where
     Arc<usize>: Reclaimable<D::Reclamation>,
 {
-    monotonic_loads(domain, StoreMode::Store);
+    monotonic_loads(domain, false, false);
 }
 
 /// An `Arc<usize>` whose value must always be `TAG`, emulating a distinct pointer type per tag.
@@ -818,8 +837,8 @@ fn unvalidated_transferred_borrow<D: ModelDomain<Reclamation = Immediate>>(
         thread::scope(|s| {
             s.spawn(|| {
                 if let Ok(arc) = a.swap(Tagged::new()).try_retag() {
-                    D::store(&b, arc);
-                    D::store(&b, Tagged::new());
+                    b.store(arc);
+                    b.store(Tagged::new());
                 }
             });
             s.spawn(|| drop(a.load()));
@@ -833,22 +852,19 @@ fn unvalidated_transferred_borrow<D: ModelDomain<Reclamation = Immediate>>(
 #[rstest]
 fn gc_concurrent_write<D: ModelDomain>(
     #[values(d!(1), dm!(1), di!(1), dim!(1))] _domain: D,
-    #[values(StoreMode::Store, StoreMode::Retire)] mode: StoreMode,
+    #[values(false, true)] retire_static: bool,
 ) where
     Arc<usize>: Reclaimable<D::Reclamation>,
 {
-    skip_unsupported_mode!(mode, D);
+    skip_unsupported_immediate!(D, retire_static);
     model::<D>(move || {
         let atomic_arc = StdArc::new(AtomicArc::<usize, D>::new(Arc::new(0)));
         thread::scope(|s| {
             s.spawn(|| drop(atomic_arc.load()));
-            s.spawn(|| {
-                let mut reclaimed = Reclaimed::new(&atomic_arc, mode);
-                reclaimed.store(Arc::new(1));
-                reclaimed.reclaim();
+            s.spawn_reclaimed::<D, _>(|| {
+                atomic_arc.store2(Arc::new(1), retire_static);
             });
         });
-        D::reclaim();
     });
 }
 
