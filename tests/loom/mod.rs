@@ -65,11 +65,17 @@ pub fn model<D: ModelDomain>(f: impl Fn() + Sync + Send + 'static) {
     if std::any::TypeId::of::<D::Synchronization>()
         != std::any::TypeId::of::<hazarc::domain::Sequential>()
     {
+        thread::RELEASE_NODE.with(|release| release.set(Some(D::release_thread_local_node)));
         loom::model(move || {
             f();
             D::release_thread_local_node();
             D::reclaim();
             assert!(!D::has_retired(), "retired Arcs still borrowed");
+            // TODO
+            // Loom resets its lazy statics, hence the static list, at each iteration: its nodes
+            // are deallocated, so the memory doesn't grow with the iterations.
+            // SAFETY: the nodes of the model's threads are released, and nothing is reclaiming
+            unsafe { D::static_list().deallocate() };
         });
     }
 }
@@ -179,6 +185,15 @@ pub mod thread {
     use loom::thread::JoinHandle;
     pub use loom::thread::{spawn, yield_now};
 
+    std::thread_local! {
+        // TODO
+        /// The node release of the model's domain, set by `model` in the test's OS thread, which
+        /// runs all the loom threads: a spawned thread releases its node before publishing its
+        /// result, as loom drops its thread-locals after, so the release would not happen before
+        /// the join, and `deallocate` at the end of the model could observe the node in use.
+        pub static RELEASE_NODE: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+    }
+
     /// Type-erased thread result.
     trait ThreadResult {}
     impl<T> ThreadResult for T {}
@@ -221,12 +236,16 @@ pub mod thread {
                     // https://github.com/tokio-rs/loom/issues/392
                     dummy.store(1, loom::sync::atomic::Ordering::Relaxed);
                     // https://github.com/tokio-rs/loom/issues/417
-                    catch_unwind(AssertUnwindSafe(|| {
+                    let result = catch_unwind(AssertUnwindSafe(|| {
                         core::mem::transmute::<
                             Box<dyn ThreadResult + Send + 'env>,
                             Box<dyn ThreadResult + Send + 'static>,
                         >(Box::new(f()))
-                    }))
+                    }));
+                    if let Some(release_node) = RELEASE_NODE.with(std::cell::Cell::get) {
+                        release_node();
+                    }
+                    result
                 }))
             })));
             ScopedJoinHandle {

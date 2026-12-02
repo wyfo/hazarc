@@ -36,16 +36,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: loom-${{ matrix.features }}
-      # Domains without asymmetric barriers are skipped by the model anyway, see `tests/loom`
+      # Domains without asymmetric barriers are skipped by the model anyway, see `tests/loom`.
+      # The loom fork (tracing, ordering downgrading, `Arc::into_raw` leak fixed) is patched in
+      # here rather than depended upon, so `Cargo.toml` keeps depending on the published loom.
       - name: test
-        run: cargo test --release --tests ${{ matrix.features }} -- --skip _d__ --skip _di__
+        run: >-
+          cargo test --release --tests ${{ matrix.features }}
+          --config 'patch.crates-io.loom.git="https://github.com/wyfo/loom.git"'
+          --config 'patch.crates-io.loom.branch="trace-downgrade"'
+          -- --skip _d__ --skip _di__
         env:
           RUSTFLAGS: "--cfg loom -C debug_assertions"
           LOOM_MAX_PREEMPTIONS: ${{ inputs.loom-preemptions }}
       - name: test hazarc_test_generation_wrap
         run: >-
-          cargo test --release --test hazarc ${{ matrix.features }} --
-          concurrent_loads:: --skip _d__ --skip _di__ --skip serialized
+          cargo test --release --test hazarc ${{ matrix.features }}
+          --config 'patch.crates-io.loom.git="https://github.com/wyfo/loom.git"'
+          --config 'patch.crates-io.loom.branch="trace-downgrade"'
+          -- concurrent_loads:: --skip _d__ --skip _di__ --skip serialized
         env:
           RUSTFLAGS: "--cfg loom -C debug_assertions --cfg=hazarc_test_generation_wrap"
           LOOM_MAX_PREEMPTIONS: ${{ inputs.loom-preemptions }}
