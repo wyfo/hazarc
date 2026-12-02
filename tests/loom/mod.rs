@@ -63,7 +63,10 @@ pub fn model<D: ModelDomain>(f: impl Fn() + Sync + Send + 'static) {
     #[cfg(not(loom))]
     {
         f();
-        D::reclaim();
+        // TODO
+        // Until nothing is reclaimed, as the drops may retire, e.g. the drop of an `AtomicArc`
+        // whose last reference is held by a retired Arc (`retire_static`)
+        while D::reclaim() > 0 {}
         assert!(!D::has_retired(), "retired Arcs still borrowed");
     }
     #[cfg(loom)]
@@ -93,7 +96,9 @@ pub fn model<D: ModelDomain>(f: impl Fn() + Sync + Send + 'static) {
                 // SAFETY: acquired above, no longer used by its thread, and not released
                 unsafe { D::static_list().release_node(DomainNodeRef::from_raw(node)) };
             }
-            D::reclaim();
+            // TODO
+            // See above
+            while D::reclaim() > 0 {}
             assert!(!D::has_retired(), "retired Arcs still borrowed");
             // TODO
             // Loom resets its lazy statics, hence the static list, at each iteration: its nodes
