@@ -5,16 +5,44 @@ use hazarc::domain::Membarrier as TestBarriers;
 use hazarc::{
     arc::ArcPtr,
     atomic::{ArcPtrBorrow, AtomicArcPtr},
-    domain::{Domain, DomainExt, Immediate, Reclaimable},
+    domain::{Domain, DomainExt, DomainNode, Immediate, Reclaimable},
 };
 use rstest::rstest;
 
-use crate::loom::{model, thread, Arc, Cell, ModelDomain, USE_RESERVED_NODES};
+use crate::loom::{disable_reserved_nodes, model, thread, Arc, Cell, ModelDomain};
 
 mod loom;
 
 type AtomicArc<T, D> = AtomicArcPtr<Arc<T>, D>;
 type AtomicOptionArc<T, D> = AtomicArcPtr<Option<Arc<T>>, D>;
+
+// TODO
+/// Declares the domain `TestDomain`, whose thread-local node is a thread-local with a destructor,
+/// or, under loom, the node reserved by [`model`] for the spawned thread, see
+/// [`crate::loom::with_reserved_node`].
+macro_rules! test_domain {
+    ($slots:literal, $synchronization:ty, $reclamation:ty) => {
+        #[derive(Debug)]
+        struct TestDomain;
+        crate::loom::thread_local! {
+            static NODE: DomainNode<TestDomain> = DomainNode::new();
+        }
+        impl Domain for TestDomain {
+            const BORROW_SLOT_COUNT: usize = $slots;
+            type Synchronization = $synchronization;
+            type Reclamation = $reclamation;
+            fn state() -> &'static hazarc::domain::DomainState<Self> {
+                hazarc::__static_state!(TestDomain)
+            }
+            fn with_node<F: FnOnce(&DomainNode<Self>) -> R, R>(f: F) -> R {
+                crate::loom::with_reserved_node(|node| match node {
+                    Some(node) => f(node),
+                    None => NODE.with(f),
+                })
+            }
+        }
+    };
+}
 
 // TODO
 /// Implements [`ModelDomain`] with immediate reclamation.
@@ -67,10 +95,7 @@ macro_rules! deferred_model_domain {
 /// Creates isolated domains per tests, using deferred reclamation.
 macro_rules! d {
     ($slots:literal) => {{
-        hazarc::domain!(TestDomain(
-            slots = $slots,
-            reclamation = crate::TestReclamation
-        ));
+        test_domain!($slots, hazarc::domain::Sequential, crate::TestReclamation);
         deferred_model_domain!(TestDomain);
         TestDomain
     }};
@@ -111,11 +136,7 @@ unsafe impl hazarc::domain::AsymmetricBarriers for TestBarriers {
 /// deferred reclamation.
 macro_rules! dm {
     ($slots:literal) => {{
-        hazarc::domain!(TestDomain(
-            slots = $slots,
-            synchronization = crate::TestBarriers,
-            reclamation = crate::TestReclamation
-        ));
+        test_domain!($slots, crate::TestBarriers, crate::TestReclamation);
         deferred_model_domain!(TestDomain);
         TestDomain
     }};
@@ -132,10 +153,11 @@ macro_rules! di {
         di!($slots, true)
     };
     ($slots:literal, $serialized:literal) => {{
-        hazarc::domain!(TestDomain(
-            slots = $slots,
-            reclamation = hazarc::domain::Immediate<$serialized>
-        ));
+        test_domain!(
+            $slots,
+            hazarc::domain::Sequential,
+            hazarc::domain::Immediate<$serialized>
+        );
         immediate_model_domain!(TestDomain);
         TestDomain
     }};
@@ -152,11 +174,11 @@ macro_rules! dim {
         dim!($slots, true)
     };
     ($slots:literal, $serialized:literal) => {{
-        hazarc::domain!(TestDomain(
-            slots = $slots,
-            synchronization = crate::TestBarriers,
-            reclamation = hazarc::domain::Immediate<$serialized>
-        ));
+        test_domain!(
+            $slots,
+            crate::TestBarriers,
+            hazarc::domain::Immediate<$serialized>
+        );
         immediate_model_domain!(TestDomain);
         TestDomain
     }};
@@ -254,7 +276,7 @@ fn concurrent_node_allocation<D: ModelDomain>(#[values(d!(1), dm!(1), di!(1), di
 where
     Arc<usize>: Reclaimable<D::Reclamation>,
 {
-    USE_RESERVED_NODES.with(|use_reserved| use_reserved.set(false));
+    disable_reserved_nodes();
     model::<D>(|| {
         let check_borrow = |b: &usize| assert!([0, 1].contains(b));
         let atomic_arc = AtomicArc::<usize, D>::new(Arc::new(0));
@@ -571,7 +593,7 @@ fn reuse_slot_dropped_in_another_thread<D: ModelDomain>(
 {
     // TODO
     // The node released by the main thread is reused by a spawned one
-    USE_RESERVED_NODES.with(|use_reserved| use_reserved.set(false));
+    disable_reserved_nodes();
     model::<D>(|| {
         // TODO
         // Allocated before the threads, which still acquire and release them
@@ -583,7 +605,7 @@ fn reuse_slot_dropped_in_another_thread<D: ModelDomain>(
             drop(atomic_arc.load());
         }
         // The node is reused by the next loading thread
-        D::release_thread_local_node();
+        D::release_node();
         thread::scope(|s| {
             s.spawn(move || drop(borrow));
             s.spawn(|| {
@@ -610,7 +632,7 @@ fn reused_slot_borrow_happens_before_drop<D: ModelDomain>(
     let other = AtomicArc::<usize, D>::new(Arc::new(0));
     let borrow = atomic_arc.load();
     // The node is reused by the next loading thread
-    D::release_thread_local_node();
+    D::release_node();
     // Relaxed flags, so the threads are ordered without being synchronized
     let wait = |flag: &AtomicBool| {
         while !flag.load(Relaxed) {
@@ -653,14 +675,14 @@ fn drop_atomic_arc_concurrent_borrow_drop<D: ModelDomain>(
 {
     // TODO
     // The node released by the main thread is reused by a spawned one
-    USE_RESERVED_NODES.with(|use_reserved| use_reserved.set(false));
+    disable_reserved_nodes();
     model::<D>(|| {
         // TODO
         // Allocated before the threads, which still acquire and release them
         D::state().reserve(3);
         let atomic_arc = AtomicArc::<WriteOnDrop, D>::new(Arc::new(WriteOnDrop::new()));
         let borrow = atomic_arc.load();
-        D::release_thread_local_node();
+        D::release_node();
         thread::scope(|s| {
             s.spawn(move || drop(atomic_arc));
             s.spawn(move || {
@@ -854,37 +876,34 @@ fn unvalidated_transferred_borrow<D: ModelDomain<Reclamation = Immediate>>(
 #[test]
 fn panic_during_write_scan() {
     use std::{
-        cell::Cell,
         panic,
         sync::atomic::{AtomicUsize, Ordering::Relaxed},
     };
 
-    use hazarc::domain::{Domain, DomainNodeRef, DomainState};
+    use hazarc::domain::DomainState;
 
     // TODO
     /// Isolated domain with one borrow slot, whose `state` panics on its second call, i.e.
     /// at the beginning of the first swap scan following the first load.
     struct PanickingDomain;
     thread_local! {
-        static LOCAL: Cell<Option<DomainNodeRef<PanickingDomain>>> = const { Cell::new(None) };
+        static NODE: DomainNode<PanickingDomain> = const { DomainNode::new() };
     }
-    unsafe impl Domain for PanickingDomain {
+    impl Domain for PanickingDomain {
         const BORROW_SLOT_COUNT: usize = 1;
         type Synchronization = hazarc::domain::Sequential;
         type Reclamation = hazarc::domain::Immediate;
         fn state() -> &'static DomainState<Self> {
             static CALLS: AtomicUsize = AtomicUsize::new(0);
-            static LIST: DomainState<PanickingDomain> = DomainState::new();
+            // SAFETY: the domain's only state
+            static LIST: DomainState<PanickingDomain> = unsafe { DomainState::new() };
             if CALLS.fetch_add(1, Relaxed) == 1 {
                 panic!("domain state access");
             }
             &LIST
         }
-        fn get_thread_local_node() -> Option<DomainNodeRef<Self>> {
-            LOCAL.with(Cell::get)
-        }
-        unsafe fn set_thread_local_node(node: Option<DomainNodeRef<Self>>) {
-            LOCAL.with(|local| local.set(node));
+        fn with_node<F: FnOnce(&DomainNode<Self>) -> R, R>(f: F) -> R {
+            NODE.with(f)
         }
     }
 

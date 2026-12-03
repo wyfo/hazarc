@@ -11,7 +11,7 @@ use core::{
 };
 
 use crate::{
-    domain::{DeferredReclamation, DelegatedReclamation, Domain, DomainExt},
+    domain::{DeferredReclamation, DelegatedReclamation, Domain, DomainExt, PrivateDomainExt},
     reclamation::ReclamationResult,
     utils::{defer, ErasedFn},
 };
@@ -145,7 +145,7 @@ impl<const MONOTONIC_STATIC_WRITES: bool> ThresholdReclamation<MONOTONIC_STATIC_
         // after, through the state in the thread's node, as folly's `hazptr_inline_executor_add`
         // SAFETY: the thread-local node is owned by the current thread, and the reference is not
         // used after the reclamation
-        let state = unsafe { D::get_or_acquire_thread_local_node().reclamation_state() };
+        let state = D::with_acquired_node(|_, node| unsafe { node.reclamation_state() });
         if state.get() != IN_THREAD_IDLE {
             state.set(IN_THREAD_PENDING);
             return;

@@ -16,9 +16,7 @@ use crate::msrv::{prelude::*, StrictProvenance, VecExt};
 use crate::{
     arc::{ArcPtr, ArcPtrExt, DropVTable},
     atomic::{AtomicArcPtr, StableAtomicArcRef, INVALIDATED, LOADING},
-    domain::{
-        private, Domain, DomainExt, DomainNodeRef, PrivateDomainExt, SlotRef, SEQ_CST_LOAD_IS_FREE,
-    },
+    domain::{private, Domain, DomainNodeRef, PrivateDomainExt, SlotRef, SEQ_CST_LOAD_IS_FREE},
     loom::sync::atomic::{
         fence, AtomicUsize, Ordering,
         Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
@@ -32,7 +30,7 @@ use crate::{
 /// [`AtomicArcPtr::swap`] and the other writes, see [`Reclamation::Swapped`].
 ///
 /// The Arc may still be borrowed by previous loads, so it is retired when dropped, its reclamation
-/// being deferred and delegated to [`DomainExt::reclaim`].
+/// being deferred and delegated to [`DomainExt::reclaim`](crate::domain::DomainExt::reclaim).
 ///
 /// [`Reclamation::Swapped`]: crate::domain::Reclamation::Swapped
 /// [`DeferredReclamation`]: crate::domain::DeferredReclamation
@@ -221,7 +219,14 @@ impl<D: Domain> Retired<D> {
     /// Retires the Arc, to be reclaimed by [`RetiredList::reclaim`]: it is written in the ring of
     /// the thread-local node, see [`RetiredRing`], and the reclamation instance is notified.
     pub(crate) fn retire(self) {
-        let node = D::get_or_acquire_thread_local_node();
+        D::with_acquired_node(move |_, node| self.retire_in(node));
+        private::Reclamation::on_retire::<D>(&D::state().reclamation);
+    }
+
+    // TODO
+    /// See [`retire`](Self::retire), with the thread-local node.
+    #[inline(always)]
+    fn retire_in(self, node: DomainNodeRef<D>) {
         // TODO
         // Relaxed, as only the owner replaces the ring; a acquired ring is still written, after the
         // entries handled by the reclamation.
@@ -284,7 +289,6 @@ impl<D: Domain> Retired<D> {
             // SAFETY: the node is owned by the current thread, with its ring
             _ => unsafe { self.retire_full(node, ptr) },
         }
-        private::Reclamation::on_retire::<D>(&D::state().reclamation);
     }
 
     // TODO

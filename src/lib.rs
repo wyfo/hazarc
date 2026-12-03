@@ -166,10 +166,11 @@
 //! inserted in the domain's global list on first access. As a consequence, the first
 //! `AtomicArc::load` for a given domain may not be wait-free.
 //!
-//! It is however possible to [access the thread-local node] explicitly before using `AtomicArc`,
-//! making all subsequent accesses wait-free. Another solution is to pre-allocate the number of
-//! nodes required by the program. In that case, insertion into the domain's global list is bounded
-//! by the number of allocated nodes, and thread-local accesses are wait-free.
+//! It is however possible to [acquire the thread-local node] explicitly, with
+//! `D::acquire_node()`, before using `AtomicArc`, making all subsequent accesses
+//! wait-free. Another solution is to pre-allocate the number of nodes required by the program.
+//! In that case, insertion into the domain's global list is bounded by the number of allocated
+//! nodes, and thread-local accesses are wait-free.
 //!
 //! #### Detached reclamation
 //!
@@ -209,7 +210,7 @@
 //! thread-local node, allocated at the first retire with a capacity of 8; a ring of twice the
 //! capacity is allocated when it is full.
 //!
-//! [access the thread-local node]: domain::DomainExt::get_or_acquire_thread_local_node
+//! [acquire the thread-local node]: domain::DomainExt::acquire_node
 //! [`ArcPtr`]: arc::ArcPtr
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]

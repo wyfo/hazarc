@@ -11,8 +11,8 @@ pub use crate::reclamation::Swapped;
 use crate::{
     arc::{ArcPtr, ArcPtrExt, ArcRef, DropVTable, NonNullArcPtr},
     domain::{
-        DeferredReclamation, Domain, DomainExt, DomainNodeRef, Immediate, PrivateDomainExt,
-        Reclaimable, SlotRef,
+        DeferredReclamation, Domain, DomainExt, DomainNode, DomainNodeRef, Immediate,
+        PrivateDomainExt, Reclaimable, SlotRef,
     },
     loom::{
         sync::atomic::{
@@ -101,33 +101,27 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
         }
         debug_assert!(!ptr.is_null());
         debug_assert_eq!(ptr.tag(), 0, "`ArcPtr` pointers must be aligned to 4");
-        let Some(node) = D::get_thread_local_node() else {
-            return self.load_acquire_node::<INTO_OWNED>(ptr);
-        };
-        if INTO_OWNED || D::BORROW_SLOT_COUNT == 0 {
-            return self.load_with_slot(ptr, node, node.extra_slot());
-        }
-        let slot = node.next_borrow_slot();
-        // A free slot may have been released by a guard dropped in another thread. Acquire, so the
-        // use of the released borrow happens before the (Release) store of the new one.
-        // With asymmetric barriers, it also orders the reset of the releasing flag after its set.
-        if !slot.load(Acquire).is_null() {
-            return self.load_find_available_slot(ptr, node);
-        }
-        self.load_with_slot(ptr, node, slot)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn load_acquire_node<const INTO_OWNED: bool>(&self, ptr: *mut ()) -> ArcPtrBorrow<A, D> {
-        D::get_or_acquire_thread_local_node();
-        self.load_impl::<INTO_OWNED>(ptr)
+        D::with_acquired_node(move |storage, node| {
+            if INTO_OWNED || D::BORROW_SLOT_COUNT == 0 {
+                return self.load_with_slot(ptr, storage, node, node.extra_slot());
+            }
+            let slot = node.next_borrow_slot();
+            // A free slot may have been released by a guard dropped in another thread. Acquire, so
+            // the use of the released borrow happens before the (Release) store of the new one.
+            // With asymmetric barriers, it also orders the reset of the releasing flag after its
+            // set.
+            if !slot.load(Acquire).is_null() {
+                return self.load_find_available_slot(ptr, storage, node);
+            }
+            self.load_with_slot(ptr, storage, node, slot)
+        })
     }
 
     #[inline(always)]
     fn load_with_slot(
         &self,
         ptr: *mut (),
+        storage: &DomainNode<D>,
         node: DomainNodeRef<D>,
         slot: SlotRef<D>,
     ) -> ArcPtrBorrow<A, D> {
@@ -150,7 +144,7 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
             self.ptr.load(SeqCst)
         };
         if ptr != ptr_checked {
-            return self.load_slow(ptr, node, slot);
+            return self.load_slow(ptr, storage, node, slot);
         }
         let borrow = ArcPtrBorrow::<A, D>::new(ptr_checked, Some(slot));
         if node.is_extra_slot(slot) {
@@ -162,8 +156,12 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
     }
 
     #[cold]
-    #[inline(never)]
-    fn load_find_available_slot(&self, ptr: *mut (), node: DomainNodeRef<D>) -> ArcPtrBorrow<A, D> {
+    fn load_find_available_slot(
+        &self,
+        ptr: *mut (),
+        storage: &DomainNode<D>,
+        node: DomainNodeRef<D>,
+    ) -> ArcPtrBorrow<A, D> {
         let slot = (node.borrow_slots().take(D::BORROW_SLOT_COUNT))
             // Acquire, see `load_impl`
             .find(|slot| slot.load(Acquire).is_null())
@@ -176,17 +174,26 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
                 );
                 node.extra_slot()
             });
-        self.load_with_slot(ptr, node, slot)
+        self.load_with_slot(ptr, storage, node, slot)
     }
 
     #[cold]
-    #[inline(never)]
     fn load_slow(
         &self,
         ptr: *mut (),
+        storage: &DomainNode<D>,
         node: DomainNodeRef<D>,
         slot: SlotRef<D>,
     ) -> ArcPtrBorrow<A, D> {
+        // TODO
+        // Both may be unused, depending on the target
+        let _ = (node, storage);
+        // TODO
+        // Where `storage` is used for the generation wrap, the node is reloaded from it, so `node` is
+        // a dead argument removed by LLVM: 4 arguments, all in registers on 32-bit ARM.
+        #[cfg(any(not(target_pointer_width = "64"), hazarc_test_generation_wrap))]
+        // SAFETY: the node of the storage is acquired, see `PrivateDomainExt::with_acquired_node`
+        let node = unsafe { storage.node.get().unwrap_unchecked() };
         let loading_ptr = if D::LOADING_GENERATION {
             // Release store, so the slot load following the acquire load in
             // `is_same_atomic_arc` cannot be stale.
@@ -282,7 +289,7 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
         // release, which could reenter `load`.
         #[cfg(any(not(target_pointer_width = "64"), hazarc_test_generation_wrap))]
         if D::LOADING_GENERATION && node.next_loading_generation().get() == 0 {
-            D::release_thread_local_node();
+            storage.release();
         }
         if outdated_or_upgraded != ptr {
             // Acquire, so the ownership transfer happens before the release
