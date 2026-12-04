@@ -52,7 +52,7 @@ macro_rules! domain {
                 }
                 &NODE
             }
-            fn on_node_acquired() {
+            fn on_thread_node_acquired() {
                 thread_local! {
                     static GUARD: DropGuard<(), fn(())> =
                         DropGuard::new((), |_| $name::release_thread_node());

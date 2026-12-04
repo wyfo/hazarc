@@ -5,7 +5,7 @@ use core::{
     cell::UnsafeCell,
     marker::PhantomData,
     mem::MaybeUninit,
-    ptr::{self, NonNull},
+    ptr::NonNull,
     sync::atomic::{
         AtomicBool,
         Ordering::{Acquire, Relaxed, Release},
@@ -126,8 +126,8 @@ impl<D> Default for PthreadKey<D> {
 #[derive(Debug)]
 pub struct PthreadKeyCreated<D: Domain>(&'static PthreadKey<D>);
 
-// SAFETY: the pthread key's value is per thread, and only the pointers of the nodes given to
-// `replace` are stored in it
+// SAFETY: the pthread key's value is per thread, and only the pointers given to `set_raw` are
+// stored in it
 unsafe impl<D: Domain> DomainNodeStorage for PthreadKeyCreated<D> {
     type Domain = D;
     #[inline(always)]
@@ -135,19 +135,16 @@ unsafe impl<D: Domain> DomainNodeStorage for PthreadKeyCreated<D> {
         // SAFETY: the key is created
         unsafe { libc::pthread_getspecific(self.0.get()) }.cast()
     }
-    fn replace(&self, node: Option<DomainNode<Self::Domain>>) -> Option<DomainNode<Self::Domain>> {
-        let prev = self.get_raw();
-        let ptr = node.map_or(ptr::null_mut(), |node| node.into_non_null().as_ptr());
+    #[inline(always)]
+    unsafe fn set_raw(&self, ptr: *mut ()) {
         // SAFETY: the key is created
         unsafe { libc::pthread_setspecific(self.0.get(), ptr.cast()) };
-        // SAFETY: the pointer of the node previously given to `replace`
-        NonNull::new(prev).map(|prev| unsafe { DomainNode::from_non_null(prev) })
     }
 }
 
 #[cfg(all(test, feature = "std", not(loom)))]
 mod tests {
-    use std::{cell::Cell, sync::Barrier, thread};
+    use std::{cell::Cell, ptr, sync::Barrier, thread};
 
     use super::PthreadKey;
     use crate::domain::{test_domain, DomainExt, DomainNodeStorage};
@@ -161,15 +158,15 @@ mod tests {
             // Created concurrently by both threads
             let key = KEY.create();
             assert!(key.get_raw().is_null());
-            assert!(key.replace(Some(TestDomain::acquire_node())).is_none());
-            let node_ptr = key.get_raw();
-            assert!(!node_ptr.is_null());
+            let node_ptr = TestDomain::acquire_node().into_non_null().as_ptr();
+            unsafe { key.set_raw(node_ptr) };
+            assert_eq!(key.get_raw(), node_ptr);
             // Both threads hold their node
             barrier.wait();
             assert_eq!(key.get_raw(), node_ptr);
-            let node = key.replace(None).unwrap();
+            unsafe { key.set_raw(ptr::null_mut()) };
             assert!(key.get_raw().is_null());
-            assert!(key.replace(Some(node)).is_none());
+            unsafe { key.set_raw(node_ptr) };
             assert_eq!(key.get_raw(), node_ptr);
             // Released by the key's destructor at the thread's exit
             node_ptr as usize
@@ -177,6 +174,7 @@ mod tests {
         let mut node_ptrs = thread::scope(|s| {
             [s.spawn(acquire_and_store), s.spawn(acquire_and_store)].map(|t| t.join().unwrap())
         });
+        // Nodes have been released in threads so they can be acquired again.
         let mut expected = [TestDomain::acquire_node(), TestDomain::acquire_node()]
             .map(|node| Cell::new(Some(node)).get_raw() as usize);
         node_ptrs.sort();

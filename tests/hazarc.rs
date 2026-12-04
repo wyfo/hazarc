@@ -40,12 +40,35 @@ macro_rules! test_domain {
                 }
                 &STATE
             }
-            type NodeStorage = &'static crate::loom::LocalKey<StdCell<Option<DomainNode<Self>>>>;
+            #[cfg(not(loom))]
+            type NodeStorage =
+                &'static std::thread::LocalKey<ManuallyDrop<StdCell<Option<DomainNode<Self>>>>>;
+            #[cfg(loom)]
+            type NodeStorage = &'static ::loom::thread::LocalKey<StdCell<Option<DomainNode<Self>>>>;
             fn thread_node_storage() -> Self::NodeStorage {
-                crate::loom::thread_local! {
+                #[cfg(not(loom))]
+                std::thread_local! {
+                    static NODE: ManuallyDrop<StdCell<Option<DomainNode<TestDomain>>>> =
+                        const { ManuallyDrop::new(StdCell::new(None)) };
+                }
+                // TODO
+                // loom makes all thread-locals inaccessible before dropping them, so the node is
+                // released by its own destructor.
+                #[cfg(loom)]
+                ::loom::thread_local! {
                     static NODE: StdCell<Option<DomainNode<TestDomain>>> = StdCell::new(None);
                 }
                 &NODE
+            }
+            fn on_thread_node_acquired() {
+                #[cfg(not(loom))]
+                {
+                    std::thread_local! {
+                        static GUARD: std::mem::DropGuard<(), fn(())> =
+                            std::mem::DropGuard::new((), |_| TestDomain::release_thread_node());
+                    }
+                    GUARD.try_with(|_| ()).ok();
+                }
             }
         }
     };
@@ -904,13 +927,21 @@ fn panic_during_write_scan() {
             }
             &LIST
         }
-        type NodeStorage = &'static std::thread::LocalKey<StdCell<Option<DomainNode<Self>>>>;
+        type NodeStorage =
+            &'static std::thread::LocalKey<ManuallyDrop<StdCell<Option<DomainNode<Self>>>>>;
         fn thread_node_storage() -> Self::NodeStorage {
             thread_local! {
-                static NODE: StdCell<Option<DomainNode<PanickingDomain>>> =
-                    const { StdCell::new(None) };
+                static NODE: ManuallyDrop<StdCell<Option<DomainNode<PanickingDomain>>>> =
+                    const { ManuallyDrop::new(StdCell::new(None)) };
             }
             &NODE
+        }
+        fn on_thread_node_acquired() {
+            thread_local! {
+                static GUARD: std::mem::DropGuard<(), fn(())> =
+                    std::mem::DropGuard::new((), |_| PanickingDomain::release_thread_node());
+            }
+            GUARD.try_with(|_| ()).ok();
         }
     }
 
