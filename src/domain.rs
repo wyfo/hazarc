@@ -1,8 +1,9 @@
 //! Globally allocated helper for the `AtomicArc` algorithm.
 //!
-//! A domain maintains a global list [`DomainList`] of per-thread nodes. Each thread participating
-//! in the domain usually caches a node reference [`DomainNodeRef`] into a thread-local storage.
-//! The [`Domain`] trait gives an interface to access the domain's list and nodes.
+//! A domain maintains a global state [`DomainState`], with a list of per-thread nodes. Each thread
+//! participating in the domain usually caches a node reference [`DomainNodeRef`] into a
+//! thread-local storage.
+//! The [`Domain`] trait gives an interface to access the domain's state and nodes.
 //!
 //! Each domain's node owns a number of borrow slots, which allows
 //! [`AtomicArc::load`](crate::AtomicArc::load) to "borrow" an Arc reference without having to
@@ -19,11 +20,48 @@
 //!
 //! # Examples
 //!
-//! Domains are usually declared using the [`domain`](crate::domain!) macro.
+//! A domain is a type implementing [`Domain`], with a static [`DomainState`] and a thread-local
+//! [`DomainNodeStorage`]. The thread-local node is a const thread-local without destructor, so
+//! its access has no lazy initialization check, released at the thread's exit by the destructor
+//! of a second thread-local, registered when the node is acquired.
 //!
 //! ```rust
-//! # use hazarc::AtomicArc;
-//! hazarc::domain!(MyDomain);
+//! use std::{
+//!     cell::Cell,
+//!     mem::{DropGuard, ManuallyDrop},
+//!     thread::LocalKey,
+//! };
+//!
+//! use hazarc::{
+//!     domain::{Domain, DomainExt, DomainNode, DomainState, Immediate, Sequential},
+//!     AtomicArc,
+//! };
+//!
+//! struct MyDomain;
+//! impl Domain for MyDomain {
+//!     const BORROW_SLOT_COUNT: usize = 8;
+//!     type Synchronization = Sequential;
+//!     type Reclamation = Immediate;
+//!     type NodeStorage = &'static LocalKey<ManuallyDrop<Cell<Option<DomainNode<Self>>>>>;
+//!     fn state() -> &'static DomainState<Self> {
+//!         static STATE: DomainState<MyDomain> = DomainState::new();
+//!         &STATE
+//!     }
+//!     fn thread_node_storage() -> Self::NodeStorage {
+//!         thread_local! {
+//!             static NODE: ManuallyDrop<Cell<Option<DomainNode<MyDomain>>>> =
+//!                 const { ManuallyDrop::new(Cell::new(None)) };
+//!         }
+//!         &NODE
+//!     }
+//!     fn on_thread_node_acquired() {
+//!         thread_local! {
+//!             static GUARD: DropGuard<(), fn(())> =
+//!                 DropGuard::new((), |_| MyDomain::release_thread_node());
+//!         }
+//!         GUARD.try_with(|_| ()).ok();
+//!     }
+//! }
 //!
 //! type MyAtomicArc<T> = AtomicArc<T, MyDomain>;
 //! ```
@@ -36,21 +74,20 @@
 //! memory leak, as the number of threads is normally bounded, and the memory allocations are indeed
 //! still reachable.
 //!
-//! However, if memory reclamation matters, an experimental `domain-gc` feature can be enabled to
-//! provide automatic domain deallocation, at the cost of some overhead in reclamation. The
-//! deallocation is best-effort; it should happen in normal cases but some non-trivial concurrent
-//! workflows can theoretically prevent it.
-//!
 //! With a deferred reclamation, each node also holds a ring of the Arcs retired by its thread,
 //! which are dropped by their reclamation, or by the list's deallocation.
 
 use alloc::alloc::{alloc_zeroed, dealloc, handle_alloc_error};
+#[cfg(loom)]
+use core::ptr::addr_of_mut;
 use core::{
     alloc::Layout,
+    any::TypeId,
     borrow::Borrow,
     cell::{Cell, UnsafeCell},
     iter,
     marker::PhantomData,
+    mem::{self, ManuallyDrop},
     ops::Deref,
     ptr::NonNull,
 };
@@ -58,7 +95,7 @@ use core::{
 use crossbeam_utils::CachePadded;
 
 #[allow(unused_imports)]
-use crate::msrv::{prelude::*, OffsetFromUnsigned, StrictProvenance};
+use crate::msrv::{prelude::*, OffsetFromUnsigned, OptionNonNullExt, StrictProvenance};
 use crate::{
     arc::ArcPtr,
     atomic::AtomicArcPtr,
@@ -66,19 +103,11 @@ use crate::{
         AtomicBool, AtomicPtr, AtomicUsize,
         Ordering::{Acquire, Relaxed, Release, SeqCst},
     },
-    msrv::{
-        fmt, hint,
-        ptr::{self, addr_of_mut},
-    },
+    msrv::{fmt, hint, ptr},
     reclamation::{RetiredList, RetiredRing, RetiredRingHeader, Swapped, ACQUIRED, NON_EMPTY},
     utils::{abort_before_overflow, defer, TaggedPtr, NULL},
 };
 
-/// Default number of borrow slots of [`domain!`](crate::domain!) and `pthread_domain!` macros.
-pub const DEFAULT_BORROW_SLOT_COUNT: usize = 32;
-
-#[cfg(feature = "domain-gc")]
-const GC_FLAG: usize = 1;
 const IN_USE: usize = 1;
 
 macro_rules! node_field {
@@ -96,23 +125,14 @@ macro_rules! node_field_getter {
     };
 }
 
-/// Accessors for the domain's static list and thread-local nodes, and parameters of the
+/// Accessors for the domain's state and thread-local node, and parameters of the
 /// `AtomicArc` algorithm.
-///
-/// The trait is usually implemented using the [`domain`](crate::domain!) macro, whose optional
-/// parameters set them.
 ///
 /// [`DomainExt`] methods can be used to handle domain's node lifecycle, and reclaim the retired
 /// Arcs.
 ///
 /// See [`module`](self) documentation.
-///
-/// # Safety
-///
-/// - [`static_list`](Self::static_list) must return a single static list.
-/// - [`get_thread_local_node`](Self::get_thread_local_node) must return the node set with
-///   [`set_thread_local_node`](Self::set_thread_local_node).
-pub unsafe trait Domain: Sized + Send + Sync + 'static {
+pub trait Domain: Sized + Send + Sync + 'static {
     /// Number of borrow slots of a thread-local node.
     const BORROW_SLOT_COUNT: usize;
     /// Synchronization of `AtomicArc` operations: [`Sequential`] for sequentially consistent
@@ -125,21 +145,107 @@ pub unsafe trait Domain: Sized + Send + Sync + 'static {
     ///
     /// See crate [documentation](crate#reclamation).
     type Reclamation: Reclamation;
-    /// Returns the domain's static list.
-    fn static_list() -> &'static DomainList<Self>;
-    /// Returns the domain's thread-local node.
-    fn get_thread_local_node() -> Option<DomainNodeRef<Self>>;
-    /// Sets the domain's thread-local node.
+    // TODO
+    /// The storage of the domain's thread-local node, see [`DomainNodeStorage`].
+    type NodeStorage: DomainNodeStorage<Domain = Self>;
+    /// Returns the domain's state.
+    // TODO
     ///
-    /// # Safety
+    /// It is always the same: the first use of a second state of the domain panics, see
+    /// [`DomainState`].
+    fn state() -> &'static DomainState<Self>;
+    // TODO
+    /// Returns the storage of the domain's thread-local node, see [`DomainNodeStorage`].
+    fn thread_node_storage() -> Self::NodeStorage;
+    // TODO
+    /// Called when the current thread gets a thread-local node while it had none (see
+    /// [`thread_node_storage`](Self::thread_node_storage)), i.e. when hazarc acquires it
+    /// (including [`DomainExt::acquire_thread_node`]) or by [`DomainExt::replace_thread_node`],
+    /// e.g. to register its release at the thread's exit; not called by
+    /// [`DomainExt::acquire_node`]. Does nothing by default.
     ///
-    /// If not `None`, the node must have been acquired from the domain's static list,
-    /// and must not have been released.
-    unsafe fn set_thread_local_node(node: Option<DomainNodeRef<Self>>);
+    /// The release of the nodes is not required: a node never released is just not reused by
+    /// another thread.
+    ///
+    /// It must not release the node just acquired; otherwise, hazarc will panic.
+    fn on_thread_node_acquired() {}
 }
 
 /// [`Domain`] utility methods to handle domain's node lifecycle and retired Arcs reclamation.
 pub trait DomainExt: Domain {
+    // TODO
+    /// Acquires a node from the domain's state, released when dropped.
+    ///
+    /// If no node has been reserved or released, a new node is allocated.
+    fn acquire_node() -> DomainNode<Self> {
+        DomainNode(Self::state().acquire_node())
+    }
+    // TODO
+    /// Ensures that at least `node_count` nodes are allocated in the domain's state, acquired or
+    /// not.
+    fn preallocate_nodes(node_count: usize) {
+        Self::state().preallocate_nodes(node_count);
+    }
+    // TODO
+    /// Acquires the thread-local node of the current thread, if not already acquired, calling
+    /// [`Domain::on_thread_node_acquired`] if so.
+    ///
+    /// Subsequent loads in the current thread are then wait-free (see the crate documentation).
+    fn acquire_thread_node() {
+        Self::acquired_thread_node();
+    }
+    // TODO
+    /// Releases the thread-local node of the current thread, if acquired, so another thread can
+    /// reuse it.
+    fn release_thread_node() {
+        drop(Self::replace_thread_node(None));
+    }
+    // TODO
+    /// Replaces the thread-local node of the current thread, returning the previous one, released
+    /// when dropped (forgetting it only leaks it).
+    ///
+    /// If the current thread had no node, and `node` is some, [`Domain::on_thread_node_acquired`]
+    /// is called.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Domain::on_thread_node_acquired`] releases the node.
+    fn replace_thread_node(node: Option<DomainNode<Self>>) -> Option<DomainNode<Self>> {
+        let storage = Self::thread_node_storage();
+        let prev = storage.get_raw();
+        let ptr = node.map(DomainNode::into_non_null).or_null();
+        // SAFETY: the pointer of a node of the domain, owned by the storage
+        unsafe { storage.set_raw(ptr) };
+        if prev.is_null() && !ptr.is_null() {
+            Self::on_thread_node_acquired();
+            assert!(
+                !storage.get_raw().is_null(),
+                "`Domain::on_thread_node_acquired` should not release the node just acquired"
+            );
+        }
+        // SAFETY: the pointer of the node previously owned by the storage, see `DomainNodeStorage`
+        NonNull::new(prev).map(|prev| unsafe { DomainNode::from_non_null(prev) })
+    }
+    // TODO
+    /// Returns the reclamation state of the thread-local node of the current thread, acquiring it
+    /// if needed, see [`DeferredReclamation::NodeState`].
+    fn get_thread_reclamation_state() -> <Self::Reclamation as DeferredReclamation>::NodeState
+    where
+        Self::Reclamation: DeferredReclamation,
+    {
+        // SAFETY: the thread-local node is owned by the current thread
+        unsafe { Self::acquired_thread_node().reclamation_state() }
+    }
+    // TODO
+    /// Sets the reclamation state of the thread-local node of the current thread, acquiring it if
+    /// needed, see [`DeferredReclamation::NodeState`].
+    fn set_thread_reclamation_state(state: <Self::Reclamation as DeferredReclamation>::NodeState)
+    where
+        Self::Reclamation: DeferredReclamation,
+    {
+        // SAFETY: the thread-local node is owned by the current thread
+        unsafe { Self::acquired_thread_node().set_reclamation_state(state) };
+    }
     // TODO
     /// The Arc swapped out of an `AtomicArc` of the domain, see [`Reclamation::Swapped`].
     type Swapped<A: ArcPtr>: Borrow<A>;
@@ -155,51 +261,46 @@ pub trait DomainExt: Domain {
         prev_ptr: *mut (),
         new_ptr: *mut (),
     ) -> Self::Swapped<A>;
-    /// Gets the domain's thread-local node, or acquires one from the static list and caches it.
-    fn get_or_acquire_thread_local_node() -> DomainNodeRef<Self> {
-        #[cold]
-        #[inline(never)]
-        fn acquire_node<D: Domain>() -> DomainNodeRef<D> {
-            let node = D::static_list().acquire_node();
-            unsafe { D::set_thread_local_node(Some(node)) };
-            node
-        }
-        Self::get_thread_local_node().unwrap_or_else(acquire_node::<Self>)
-    }
-    /// Releases the domain's thread-local node, if there is one stored.
-    fn release_thread_local_node() {
-        if let Some(node) = Self::get_thread_local_node() {
-            unsafe { Self::set_thread_local_node(None) };
-            unsafe { Self::static_list().release_node(node) };
-        }
-    }
     /// Attempts to reclaim the retired Arcs of the domain.
     ///
-    /// See [`DomainList::reclaim`].
+    /// Returns the [`ReclamationResult`], e.g. the number of reclaimed Arcs.
     fn reclaim() -> ReclamationResult
     where
         Self::Reclamation: DeferredReclamation,
     {
-        Self::static_list().reclaim()
+        Self::state().reclaim()
     }
     /// Returns whether the domain has some retired Arcs to be reclaimed.
     ///
-    /// See [`DomainList::has_retired`].
+    /// The reclamation is asked first, see [`DeferredReclamation::has_retired`]; otherwise, the
+    /// retired Arcs of the domain are looked up.
     fn has_retired() -> bool
     where
         Self::Reclamation: DeferredReclamation,
     {
-        Self::static_list().has_retired()
+        Self::state().has_retired()
     }
     // TODO
-    /// Returns the reclamation instance of the domain.
-    ///
-    /// See [`DomainList::reclamation`].
+    /// Returns the reclamation instance of the domain, e.g. to configure a
+    /// `ThresholdReclamation`.
     fn reclamation() -> &'static Self::Reclamation
     where
         Self::Reclamation: DeferredReclamation,
     {
-        Self::static_list().reclamation()
+        Self::state().reclamation()
+    }
+    // TODO
+    /// Deallocates the domain's state: its nodes, and with a deferred reclamation, its retired
+    /// Arcs, which are reclaimed first. The state stays usable.
+    ///
+    /// See also [`deallocate_domains`].
+    ///
+    /// # Safety
+    ///
+    /// All the domain's nodes must have been released, and no reclamation must be ongoing.
+    unsafe fn deallocate() {
+        // SAFETY: same contract
+        unsafe { Self::state().deallocate() };
     }
 }
 
@@ -237,6 +338,32 @@ pub(crate) trait PrivateDomainExt: Domain {
         <Self::Reclamation as private::Reclamation>::LOADING_GENERATION;
     /// Whether slots have a releasing flag, see [`SlotRef::releasing`].
     const RELEASING_FLAG: bool = Self::ASYMMETRIC_BARRIERS && Self::IMMEDIATE;
+    // TODO
+    /// Returns the domain's thread-local node, if acquired.
+    ///
+    /// The node must not be used after running user code (e.g. drops), which may release it.
+    #[inline(always)]
+    fn thread_node() -> Option<DomainNodeRef<Self>> {
+        let ptr = NonNull::new(Self::thread_node_storage().get_raw())?;
+        // SAFETY: the node of the storage, see `DomainNodeStorage`
+        Some(unsafe { DomainNodeRef::from_non_null(ptr) })
+    }
+    // TODO
+    /// Returns the domain's thread-local node, acquired from the domain's state if there is none,
+    /// calling [`Domain::on_thread_node_acquired`].
+    ///
+    /// The node must not be used after running user code (e.g. drops), which may release it.
+    #[inline(always)]
+    fn acquired_thread_node() -> DomainNodeRef<Self> {
+        #[cold]
+        fn acquire<D: Domain>() -> DomainNodeRef<D> {
+            drop(D::replace_thread_node(Some(D::acquire_node())));
+            // SAFETY: `replace_thread_node` checks that `on_thread_node_acquired` didn't release
+            // the node
+            unsafe { D::thread_node().unwrap_unchecked() }
+        }
+        Self::thread_node().unwrap_or_else(acquire::<Self>)
+    }
 }
 
 impl<D: Domain> PrivateDomainExt for D {}
@@ -365,7 +492,7 @@ pub struct Immediate<const SERIALIZED: bool = false>;
 /// The borrows' release is cheaper than with [`Immediate`], but the stored Arcs must be
 /// `'static`, see [`Reclaimable`].
 ///
-/// An instance is stored in the domain's list ([`NEW`](Self::NEW)), and notified of the retired
+/// An instance is stored in the domain's state ([`NEW`](Self::NEW)), and notified of the retired
 /// Arcs and of the node allocations, so it can trigger the reclamations, in the retiring thread or e.g. in a
 /// background thread, see [`ThresholdReclamation`].
 pub trait DeferredReclamation: Sized + Send + Sync + 'static {
@@ -381,22 +508,22 @@ pub trait DeferredReclamation: Sized + Send + Sync + 'static {
     const MONOTONIC_STATIC_WRITES: bool = true;
     // TODO
     /// A state stored in each node of the domain, for its owner, e.g. the state of a reclamation
-    /// run by the retiring thread, see [`DomainNodeRef::reclamation_state`]: default-constructed
-    /// at the node allocation, kept across the node's owners, and dropped with the node, possibly
-    /// by another thread.
-    type NodeState: Default + Send;
+    /// run by the retiring thread: reset to its default value at each acquisition of the node, and
+    /// accessed by copy, as a `Cell`, see [`DomainExt::get_thread_reclamation_state`] and
+    /// [`DomainExt::set_thread_reclamation_state`].
+    type NodeState: Default + Copy + Send;
     // TODO
     /// Called after the retire of an Arc, e.g. to trigger a reclamation above a threshold, see
-    /// [`DomainList::reclaim`].
+    /// [`DomainExt::reclaim`].
     fn on_retire<D: Domain<Reclamation = Self>>(&self);
     // TODO
     /// Called after a reclamation of the domain, with its result, which it may modify, e.g. to
     /// report in [`remaining`](ReclamationResult::remaining) the Arcs still retired in the whole
-    /// domain, see [`DomainList::reclaim`].
+    /// domain, see [`DomainExt::reclaim`].
     fn on_reclaim<D: Domain<Reclamation = Self>>(&self, _result: &mut ReclamationResult) {}
     // TODO
     /// Returns whether the domain has some retired Arcs, if the reclamation knows it, e.g. by
-    /// counting them, see [`DomainList::has_retired`]; `None` by default, the retired Arcs of the
+    /// counting them, see [`DomainExt::has_retired`]; `None` by default, the retired Arcs of the
     /// domain being then looked up.
     fn has_retired<D: Domain<Reclamation = Self>>(&self) -> Option<bool> {
         None
@@ -428,7 +555,7 @@ pub(crate) mod private {
         /// be non-monotonic, see `DeferredReclamation::MONOTONIC_STATIC_WRITES`.
         const LOADING_GENERATION: bool;
         const NEW: Self;
-        type NodeState: Default + Send;
+        type NodeState: Default + Copy + Send;
         fn on_retire<D: Domain<Reclamation = Self>>(&self) {}
         fn on_reclaim<D: Domain<Reclamation = Self>>(&self, _result: &mut ReclamationResult) {}
     }
@@ -495,13 +622,205 @@ pub(crate) mod private {
     }
 }
 
-/// The domain's list.
+// TODO
+/// The storage of the thread-local node of a domain, given by [`Domain::thread_node_storage`].
+///
+/// It holds at most one node of its [`Domain`](Self::Domain) per thread, as a raw pointer: hazarc
+/// reads it at every load with [`get_raw`](Self::get_raw), gives it a node with
+/// [`set_raw`](Self::set_raw) when none is acquired, and releases it by setting a null pointer, see
+/// [`DomainExt::replace_thread_node`].
+/// `Cell<Option<DomainNode<D>>>` implements it, as well as, with the `std` feature, a reference to a
+/// std `thread_local!` of it wrapped in a `ManuallyDrop`, so its access has no lazy initialization
+/// check (see the [module documentation](self#examples) for its release); a raw thread-local
+/// storage, e.g. a pthread key, can implement it directly with `pthread_getspecific` and
+/// `pthread_setspecific` over [`DomainNode::into_non_null`], without allocation.
+///
+/// Releasing the node at the thread's exit is not required: a node never released is just not
+/// reused by another thread. A storage may do it, e.g. in the destructor of a pthread key, by
+/// dropping [`DomainNode::from_non_null`] of the stored pointer.
+///
+/// # Safety
+///
+/// [`get_raw`](Self::get_raw) returns the last pointer given to [`set_raw`](Self::set_raw) on the
+/// current thread, or null if none. In particular, the node is never accessible from another
+/// thread.
+pub unsafe trait DomainNodeStorage {
+    // TODO
+    /// The domain of the stored node.
+    type Domain: Domain;
+    // TODO
+    /// Returns the pointer of the node of the current thread, or null if none, see the trait's
+    /// safety contract.
+    fn get_raw(&self) -> *mut ();
+    // TODO
+    /// Stores the pointer of the node of the current thread, overwriting the previous one without
+    /// releasing its node (it is leaked if not taken back before with [`get_raw`](Self::get_raw)).
+    ///
+    /// hazarc never runs user code while using a node, so a node may be released in a destructor,
+    /// e.g. one run at the end of a load.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` is null, or comes from [`DomainNode::into_non_null`] of a node of
+    /// [`Domain`](Self::Domain), whose ownership is transferred to the storage.
+    unsafe fn set_raw(&self, ptr: *mut ());
+}
+
+// SAFETY: `Cell` is not `Sync`, so its node is only accessible from the current thread
+unsafe impl<D: Domain> DomainNodeStorage for Cell<Option<DomainNode<D>>> {
+    type Domain = D;
+    #[inline(always)]
+    fn get_raw(&self) -> *mut () {
+        // SAFETY: `Cell` is not `Sync`, and the reference doesn't escape this expression, during
+        // which the cell isn't written
+        let node = unsafe { &*self.as_ptr() }.as_ref();
+        node.map(|node| node.0.into_non_null()).or_null()
+    }
+    #[inline(always)]
+    unsafe fn set_raw(&self, ptr: *mut ()) {
+        // SAFETY: see the method contract
+        let node = NonNull::new(ptr).map(|ptr| unsafe { DomainNode::from_non_null(ptr) });
+        // TODO
+        // The previous node is overwritten without being released
+        mem::forget(self.replace(node));
+    }
+}
+
+// TODO
+// `LocalKey::with` panics if the thread-local is destroyed, which can only happen in the
+// destructor of another thread-local.
+#[cfg(any(feature = "std", loom))]
+macro_rules! local_key_node_storage {
+    ($local_key:ty) => {
+        // SAFETY: the thread-local is per thread, see the `Cell` implementation
+        unsafe impl<D: Domain> DomainNodeStorage for &'static $local_key {
+            type Domain = D;
+            #[inline(always)]
+            fn get_raw(&self) -> *mut () {
+                self.with(|node| node.get_raw())
+            }
+            #[inline(always)]
+            unsafe fn set_raw(&self, ptr: *mut ()) {
+                // SAFETY: see the method contract
+                self.with(|storage| unsafe { storage.set_raw(ptr) });
+            }
+        }
+    };
+}
+#[cfg(feature = "std")]
+local_key_node_storage!(std::thread::LocalKey<ManuallyDrop<Cell<Option<DomainNode<D>>>>>);
+#[cfg(loom)]
+local_key_node_storage!(loom::thread::LocalKey<Cell<Option<DomainNode<D>>>>);
+
+// TODO
+/// A node acquired from the domain's state, see [`DomainExt::acquire_node`], released when
+/// dropped.
+///
+/// It is not `Sync`, so it is never used by two threads at the same time. The domain's
+/// thread-local node is stored in a [`DomainNodeStorage`].
+pub struct DomainNode<D: Domain>(DomainNodeRef<D>);
+
+// SAFETY: the node has no thread affinity, and is only used by a single thread at a time, as
+// `DomainNode` is not `Sync`
+unsafe impl<D: Domain> Send for DomainNode<D> {}
+
+impl<D: Domain> DomainNode<D> {
+    // TODO
+    /// Converts into the pointer of the node, without releasing it.
+    pub fn into_non_null(self) -> NonNull<()> {
+        ManuallyDrop::new(self).0.into_non_null()
+    }
+
+    // TODO
+    /// Creates a domain node from a pointer returned by [`into_non_null`](Self::into_non_null).
+    ///
+    /// # Safety
+    ///
+    /// The pointer must come from [`into_non_null`](Self::into_non_null) of the same domain, and not have
+    /// been converted back since.
+    pub unsafe fn from_non_null(ptr: NonNull<()>) -> Self {
+        // SAFETY: see the function contract
+        Self(unsafe { DomainNodeRef::from_non_null(ptr) })
+    }
+}
+
+impl<D: Domain> Drop for DomainNode<D> {
+    fn drop(&mut self) {
+        // SAFETY: the node has been acquired from the domain's state, and not released
+        unsafe { self.0.release() };
+    }
+}
+
+impl<D: Domain> fmt::Debug for DomainNode<D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("DomainNode").field(&self.0).finish()
+    }
+}
+
+// TODO
+/// The registered domain states, appended at the end like the nodes, see
+/// [`DomainState::register`].
+#[cfg(not(loom))]
+static DOMAIN_STATES: AtomicPtr<DomainStateLink> = AtomicPtr::new(NULL.cast());
+#[cfg(loom)]
+loom::lazy_static! {
+    static ref DOMAIN_STATES: AtomicPtr<DomainStateLink> = AtomicPtr::new(NULL.cast());
+}
+
+// TODO
+/// Initial `next` of a [`DomainStateLink`], until its state is registered; as a next state can
+/// only be appended to a registered state, a non-null `next` is never flagged.
+const UNREGISTERED: *mut DomainStateLink = ptr::without_provenance_mut(0b1);
+
+// TODO
+/// The link of a [`DomainState`] in [`DOMAIN_STATES`].
+struct DomainStateLink {
+    // TODO
+    /// The next registered state, [`UNREGISTERED`] until this one is registered.
+    next: AtomicPtr<DomainStateLink>,
+    vtable: &'static DomainStateVTable,
+}
+
+// TODO
+/// The type-erased operations of a [`DomainState`].
+struct DomainStateVTable {
+    type_id: fn() -> TypeId,
+    deallocate: unsafe fn(*const DomainStateLink),
+}
+
+// TODO
+/// Deallocates all the registered domain states, see [`DomainExt::deallocate`].
+///
+/// # Safety
+///
+/// Same as [`DomainExt::deallocate`], for every domain.
+pub unsafe fn deallocate_domains() {
+    // TODO
+    // Acquire, as a state may be built at runtime, e.g. leaked from a `Box`, see
+    // `DomainState::register`.
+    let mut link = DOMAIN_STATES.load(Acquire);
+    while link.addr() > UNREGISTERED.addr() {
+        // SAFETY: a registered state is static
+        let next = unsafe { (*link).next.load(Acquire) };
+        // SAFETY: the vtable matches the state; same contract
+        unsafe { ((*link).vtable.deallocate)(link) };
+        link = next;
+    }
+}
+
+// TODO
+/// The domain's state: the list of its nodes, its retired Arcs and its reclamation.
+///
+/// A domain must have a single state: it is registered at its first use, which panics if
+/// another state of the same domain is already registered.
 ///
 /// See [`module`](self) documentation.
-pub struct DomainList<D: Domain> {
-    head: AtomicPtr<DomainNode<D>>,
-    #[cfg(feature = "domain-gc")]
-    active_nodes_and_reclamations: AtomicUsize,
+#[repr(C)]
+pub struct DomainState<D: Domain> {
+    // TODO
+    /// First field, so the link's address is the state's one, see [`DomainStateVTable`].
+    link: DomainStateLink,
+    head: AtomicPtr<DomainNodeInner<D>>,
     // TODO
     /// Number of ongoing synchronized reclamations, which may upgrade borrows; only used with
     /// asymmetric barriers and immediate reclamation.
@@ -512,26 +831,38 @@ pub struct DomainList<D: Domain> {
     // TODO
     /// The reclamation instance, notified of the retired Arcs, see [`DeferredReclamation`].
     pub(crate) reclamation: D::Reclamation,
+    // TODO
+    /// Aligns the state to a cache line, as the ongoing reclamation count and the retired stack
+    /// may be accessed a lot in read-write.
+    _padding: CachePadded<()>,
     _domain: PhantomData<D>,
 }
 
-impl<D: Domain> Default for DomainList<D> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl<D: Domain> DomainState<D> {
+    const VTABLE: DomainStateVTable = DomainStateVTable {
+        type_id: TypeId::of::<D>,
+        // SAFETY: the link is the first field of the state (`repr(C)`); same contract as
+        // `DomainState::deallocate`
+        deallocate: |link| unsafe { (*link.cast::<Self>()).deallocate() },
+    };
 
-impl<D: Domain> DomainList<D> {
-    /// Constructs a new, empty `DomainList`.
+    /// Constructs a new, empty `DomainState`.
+    // TODO
+    ///
+    /// It must be the only state of the domain, returned by [`Domain::state`]: the first use of a
+    /// second state panics.
     #[cfg_attr(loom, const_fn::const_fn(cfg(false)))]
     pub const fn new() -> Self {
         Self {
+            link: DomainStateLink {
+                next: AtomicPtr::new(UNREGISTERED),
+                vtable: &Self::VTABLE,
+            },
             head: AtomicPtr::new(NULL.cast()),
-            #[cfg(feature = "domain-gc")]
-            active_nodes_and_reclamations: AtomicUsize::new(0),
             ongoing_reclamations: AtomicUsize::new(0),
             retired: RetiredList::new(),
             reclamation: <D::Reclamation as private::Reclamation>::NEW,
+            _padding: CachePadded::new(()),
             _domain: PhantomData,
         }
     }
@@ -565,12 +896,58 @@ impl<D: Domain> DomainList<D> {
         })
     }
 
-    pub(crate) fn nodes(&self) -> Nodes<'_, D> {
-        let guard = ListAccessGuard::new(self);
-        Nodes {
-            next: guard.head(),
-            _guard: guard,
+    fn head(&self) -> Option<DomainNodeRef<D>> {
+        // TODO
+        // Relaxed, as there is nothing to synchronize with the registration
+        if self.link.next.load(Relaxed) == UNREGISTERED {
+            self.register();
         }
+        unsafe { DomainNodeRef::new(self.head.load(SeqCst)) }
+    }
+
+    // TODO
+    /// Appends the state at the end of [`DOMAIN_STATES`] if not already there (compared by
+    /// address, as another thread may have appended it), then clears its `UNREGISTERED` flag.
+    ///
+    /// Of two states of the same domain, the later appended one always meets the other first, so
+    /// it panics before being appended.
+    #[cold]
+    fn register(&self) {
+        let this = ptr::from_ref(&self.link).cast_mut();
+        let mut next_ptr: &AtomicPtr<DomainStateLink> = &DOMAIN_STATES;
+        let mut next = next_ptr.load(Acquire);
+        loop {
+            if next.addr() > UNREGISTERED.addr() {
+                if next == this {
+                    break;
+                }
+                // SAFETY: a registered state is static
+                let link = unsafe { &*next };
+                assert_ne!(
+                    (link.vtable.type_id)(),
+                    TypeId::of::<D>(),
+                    "`DomainState` should have a single instance per `Domain`"
+                );
+                next_ptr = &link.next;
+                next = next_ptr.load(Acquire);
+                continue;
+            }
+            // TODO
+            // A state may be built at runtime, e.g. leaked from a `Box`, by a thread unrelated to
+            // the ones traversing the list: the append is Release, and the traversal loads are
+            // Acquire, so the fields of the appended state (its vtable, its next) are observed.
+            match next_ptr.compare_exchange(next, this, Release, Acquire) {
+                Ok(_) => break,
+                Err(n) => next = n,
+            }
+        }
+        // TODO
+        // A failure means that a next state has been appended, so this one is registered.
+        let _ = (self.link.next).compare_exchange(UNREGISTERED, NULL.cast(), Relaxed, Relaxed);
+    }
+
+    pub(crate) fn nodes(&self) -> Nodes<D> {
+        Nodes { next: self.head() }
     }
 
     pub(crate) fn nodes_or_allocate(&self) -> impl Iterator<Item = DomainNodeRef<D>> + '_ {
@@ -582,14 +959,13 @@ impl<D: Domain> DomainList<D> {
                 }
             }
         }
-        let guard = ListAccessGuard::new(self);
         let mut node = None::<DomainNodeRef<D>>;
         let mut allocated_node = AllocatedNode(None);
         iter::from_fn(move || {
             // https://github.com/rust-lang/rust/issues/108808#issuecomment-3844459281
             let _ = &allocated_node; // CAPTURE THE FULL STRUCT!
             let node_ptr = node.map_or(&self.head, |n| node_field!(n.next));
-            node = node.map_or_else(|| guard.head(), |n| n.next());
+            node = node.map_or_else(|| self.head(), |n| n.next());
             if node.is_none() {
                 let new_node =
                     (allocated_node.0).get_or_insert_with(|| DomainNodeRef::<D>::allocate());
@@ -613,36 +989,25 @@ impl<D: Domain> DomainList<D> {
         })
     }
 
-    /// Reserves `node_count` nodes in the list.
-    ///
-    /// This method doesn't take into account if the nodes are acquired or not, it just makes sure
-    /// there are at least `node_count` nodes allocated.
-    pub fn reserve(&'static self, node_count: usize) {
+    // TODO
+    /// Ensures that at least `node_count` nodes are allocated in the list, acquired or not.
+    pub(crate) fn preallocate_nodes(&'static self, node_count: usize) {
         for _ in self.nodes_or_allocate().take(node_count) {}
     }
 
     /// Acquires a node from the list.
     ///
     /// If no node has been reserved or released, a new node is allocated.
-    pub fn acquire_node(&self) -> DomainNodeRef<D> {
+    pub(crate) fn acquire_node(&self) -> DomainNodeRef<D> {
         for node in self.nodes_or_allocate() {
             if node.try_acquire() {
-                core::mem::forget(ListAccessGuard::new(self));
+                let state = node_field!(node.reclamation_state).get();
+                // SAFETY: the node is acquired by the current thread
+                unsafe { *state = Default::default() };
                 return node;
             }
         }
         unreachable!()
-    }
-
-    /// Releases the node, keeping it in the list for another thread to acquire it.
-    ///
-    /// # Safety
-    ///
-    /// The node must have been acquired from the list and not have been released yet.
-    pub unsafe fn release_node(&self, node: DomainNodeRef<D>) {
-        // SAFETY: same contract
-        unsafe { node.release() };
-        drop(ListAccessGuard(self));
     }
 
     /// Deallocates the list.
@@ -650,15 +1015,13 @@ impl<D: Domain> DomainList<D> {
     /// # Safety
     ///
     /// All list's nodes must have been released, and no reclamation must be ongoing.
-    pub unsafe fn deallocate(&self) {
-        #[cfg(feature = "domain-gc")]
-        debug_assert_eq!(self.active_nodes_and_reclamations.load(SeqCst), 0);
+    pub(crate) unsafe fn deallocate(&self) {
         // TODO
         // All the nodes being released, the retired Arcs are no longer borrowed. A retire by their
         // drops acquires a node for the current thread, released before the deallocation.
         if D::DEFERRED {
             while self.reclaim_impl().reclaimed > 0 {}
-            D::release_thread_local_node();
+            D::release_thread_node();
         }
         let mut head = unsafe { DomainNodeRef::<D>::new(self.head.swap(NULL.cast(), SeqCst)) };
         while let Some(node) = head {
@@ -672,7 +1035,7 @@ impl<D: Domain> DomainList<D> {
     /// Attempts to reclaim the retired Arcs of the domain.
     ///
     /// Returns the [`ReclamationResult`], e.g. the number of reclaimed Arcs.
-    pub fn reclaim(&self) -> ReclamationResult
+    pub(crate) fn reclaim(&self) -> ReclamationResult
     where
         D::Reclamation: DeferredReclamation,
     {
@@ -689,7 +1052,7 @@ impl<D: Domain> DomainList<D> {
     ///
     /// The reclamation is asked first, see [`DeferredReclamation::has_retired`]; otherwise, the
     /// retired Arcs of the domain are looked up.
-    pub fn has_retired(&self) -> bool
+    pub(crate) fn has_retired(&self) -> bool
     where
         D::Reclamation: DeferredReclamation,
     {
@@ -699,7 +1062,7 @@ impl<D: Domain> DomainList<D> {
 
     // TODO
     /// Returns the reclamation instance, e.g. to configure a `ThresholdReclamation`.
-    pub fn reclamation(&self) -> &D::Reclamation
+    pub(crate) fn reclamation(&self) -> &D::Reclamation
     where
         D::Reclamation: DeferredReclamation,
     {
@@ -707,9 +1070,15 @@ impl<D: Domain> DomainList<D> {
     }
 }
 
-impl<D: Domain> fmt::Debug for DomainList<D> {
+impl<D: Domain> Default for DomainState<D> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<D: Domain> fmt::Debug for DomainState<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DomainList")
+        f.debug_struct("DomainState")
             .field("domain", &core::any::type_name::<D>())
             .field(
                 "nodes",
@@ -720,14 +1089,12 @@ impl<D: Domain> fmt::Debug for DomainList<D> {
 }
 
 // TODO
-/// Iterator over the nodes of a list, which are not deallocated while it is alive, see
-/// [`ListAccessGuard`].
-pub(crate) struct Nodes<'a, D: Domain> {
+/// Iterator over the nodes of a list.
+pub(crate) struct Nodes<D: Domain> {
     next: Option<DomainNodeRef<D>>,
-    _guard: ListAccessGuard<'a, D>,
 }
 
-impl<D: Domain> Iterator for Nodes<'_, D> {
+impl<D: Domain> Iterator for Nodes<D> {
     type Item = DomainNodeRef<D>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -737,92 +1104,8 @@ impl<D: Domain> Iterator for Nodes<'_, D> {
     }
 }
 
-struct ListAccessGuard<'a, D: Domain>(&'a DomainList<D>);
-
-impl<'a, D: Domain> ListAccessGuard<'a, D> {
-    fn new(list: &'a DomainList<D>) -> Self {
-        #[cfg(feature = "domain-gc")]
-        let active = (list.active_nodes_and_reclamations).fetch_add(1 << GC_FLAG, SeqCst);
-        // Loom doesn't support SeqCst operations, so the Dekker with the GC, between this
-        // increment and the head load, needs an explicit fence
-        #[cfg(all(feature = "domain-gc", loom))]
-        crate::loom::sync::atomic::fence(SeqCst);
-        #[cfg(feature = "domain-gc")]
-        abort_before_overflow!(active, "too many active nodes and reclamations");
-        Self(list)
-    }
-
-    fn head(&self) -> Option<DomainNodeRef<D>> {
-        #[cfg_attr(not(feature = "domain-gc"), allow(unused_mut))]
-        let mut head = self.0.head.load(SeqCst);
-        #[cfg(feature = "domain-gc")]
-        if head.has_flag(GC_FLAG) {
-            let new_head = head.without_flag(GC_FLAG);
-            match self.0.head.compare_exchange(head, new_head, SeqCst, SeqCst) {
-                Ok(_) => head = new_head,
-                Err(h) => head = h,
-            }
-            debug_assert!(!head.has_flag(GC_FLAG));
-        }
-        unsafe { DomainNodeRef::new(head) }
-    }
-}
-
-impl<D: Domain> Drop for ListAccessGuard<'_, D> {
-    fn drop(&mut self) {
-        // TODO
-        // The last active guard reclaims the retired Arcs before the GC, as the rings must be empty
-        // for the deallocation: while still counted, so the guards of the reclamations don't
-        // trigger a nested GC. A retire by the drops acquires a node, which then prevents the GC
-        // until its release.
-        #[cfg(feature = "domain-gc")]
-        if D::DEFERRED && self.0.active_nodes_and_reclamations.load(SeqCst) == 1 << GC_FLAG {
-            while self.0.reclaim_impl().reclaimed > 0 {}
-        }
-        #[cfg(feature = "domain-gc")]
-        if (self.0.active_nodes_and_reclamations).fetch_sub(1 << GC_FLAG, SeqCst) == 1 << GC_FLAG {
-            if (self.0.active_nodes_and_reclamations)
-                .compare_exchange(0, GC_FLAG, SeqCst, SeqCst)
-                .is_err()
-            {
-                return;
-            }
-            let head_ptr = self.0.head.load(SeqCst);
-            let gc_head_ptr = head_ptr.with_flag(GC_FLAG);
-            let head = unsafe { DomainNodeRef::<D>::new(head_ptr) };
-            if head.is_some() {
-                self.0.head.store(gc_head_ptr, SeqCst);
-                // Loom doesn't support SeqCst operations, see `ListAccessGuard::new`
-                #[cfg(loom)]
-                crate::loom::sync::atomic::fence(SeqCst);
-                // TODO
-                // The retired Arcs of the rings must have been reclaimed, see above
-                if self.0.active_nodes_and_reclamations.load(SeqCst) == GC_FLAG
-                    && iter::successors(head, |&node| node.next()).all(|n| {
-                        !n.has_retired() && n.borrow_slots().all(|s| s.load(Acquire).is_null())
-                    })
-                    && (self.0.head)
-                        .compare_exchange(gc_head_ptr, NULL.cast(), SeqCst, Relaxed)
-                        .is_ok()
-                {
-                    let mut head = unsafe { DomainNodeRef::<D>::new(head_ptr) };
-                    while let Some(node) = head {
-                        head = node.next();
-                        unsafe { node.deallocate() };
-                    }
-                } else {
-                    self.0.head.store(head_ptr, SeqCst);
-                }
-            }
-            self.0
-                .active_nodes_and_reclamations
-                .fetch_and(!GC_FLAG, SeqCst);
-        }
-    }
-}
-
-pub(crate) struct DomainNode<D: Domain> {
-    next: AtomicPtr<DomainNode<D>>,
+pub(crate) struct DomainNodeInner<D: Domain> {
+    next: AtomicPtr<DomainNodeInner<D>>,
     in_use: AtomicUsize,
     atomic_arc_slot: AtomicUsize,
     /// Read on slot accesses and written on deallocation, so loom detects slot accesses that
@@ -834,13 +1117,14 @@ pub(crate) struct DomainNode<D: Domain> {
     // Wrapping around BORROW_SLOT_COUNT
     next_borrow_slot_idx: Cell<usize>,
     // TODO
-    /// The state of the reclamation for the owner, see [`DomainNodeRef::reclamation_state`].
+    /// The state of the reclamation for the owner, reset at each acquisition, see
+    /// [`DeferredReclamation::NodeState`].
     reclamation_state: UnsafeCell<<D::Reclamation as private::Reclamation>::NodeState>,
     // TODO
     /// Ring of the Arcs retired by the owner, with a deferred reclamation, flagged with
     /// [`ACQUIRED`] by a reclamation, or [`NON_EMPTY`], see [`RetiredRing`].
     retired_ring: AtomicPtr<RetiredRingHeader>,
-    // borrow slots + extra slot are stored at the end of DomainNode
+    // borrow slots + extra slot are stored at the end of DomainNodeInner
 }
 
 /// A static reference to a domain's node.
@@ -849,7 +1133,7 @@ pub(crate) struct DomainNode<D: Domain> {
 ///
 /// See [`module`](self) documentation.
 pub struct DomainNodeRef<D: Domain> {
-    node: NonNull<DomainNode<D>>,
+    node: NonNull<DomainNodeInner<D>>,
     _domain: PhantomData<D>,
 }
 
@@ -862,7 +1146,7 @@ impl<D: Domain> Clone for DomainNodeRef<D> {
 impl<D: Domain> Copy for DomainNodeRef<D> {}
 
 impl<D: Domain> DomainNodeRef<D> {
-    unsafe fn new(ptr: *const DomainNode<D>) -> Option<Self> {
+    unsafe fn new(ptr: *const DomainNodeInner<D>) -> Option<Self> {
         Some(Self {
             node: NonNull::new(ptr.cast_mut())?,
             _domain: PhantomData,
@@ -870,7 +1154,7 @@ impl<D: Domain> DomainNodeRef<D> {
     }
 
     /// Converts the node reference to a raw pointer.
-    pub fn into_raw(self) -> NonNull<()> {
+    pub fn into_non_null(self) -> NonNull<()> {
         self.node.cast()
     }
 
@@ -878,8 +1162,8 @@ impl<D: Domain> DomainNodeRef<D> {
     ///
     /// # Safety
     ///
-    /// The pointer must have been obtained from [`into_raw`](Self::into_raw).
-    pub unsafe fn from_raw(ptr: NonNull<()>) -> Self {
+    /// The pointer must have been obtained from [`into_non_null`](Self::into_non_null).
+    pub unsafe fn from_non_null(ptr: NonNull<()>) -> Self {
         Self {
             node: ptr.cast(),
             _domain: PhantomData,
@@ -895,7 +1179,7 @@ impl<D: Domain> DomainNodeRef<D> {
     #[inline(always)]
     fn layout() -> (Layout, usize) {
         let slot_words = (D::BORROW_SLOT_COUNT + 1) * Self::SLOT_WORDS;
-        let (layout, slots_offset) = Layout::new::<DomainNode<D>>()
+        let (layout, slots_offset) = Layout::new::<DomainNodeInner<D>>()
             .extend(Layout::array::<AtomicPtr<()>>(slot_words).unwrap())
             .unwrap();
         // Cache-padded, to avoid false sharing with neighbor allocations
@@ -928,11 +1212,6 @@ impl<D: Domain> DomainNodeRef<D> {
             node: NonNull::new(ptr).unwrap_or_else(|| handle_alloc_error(layout)),
             _domain: PhantomData,
         };
-        // SAFETY: the field is in bounds of the allocation
-        unsafe {
-            let ptr = node.as_ptr();
-            addr_of_mut!((*ptr).reclamation_state).write(UnsafeCell::default());
-        }
         // loom atomics have an internal state, so they cannot be zero-initialized
         #[cfg(loom)]
         unsafe {
@@ -971,8 +1250,6 @@ impl<D: Domain> DomainNodeRef<D> {
             // SAFETY: the ring is allocated with `D`, and the node is no longer accessed
             unsafe { RetiredRing::<D>::from_raw(ring).deallocate() };
         }
-        // SAFETY: the node is no longer accessed
-        unsafe { ptr::drop_in_place(addr_of_mut!((*self.as_ptr()).reclamation_state)) };
         #[cfg(loom)]
         unsafe {
             let ptr = self.as_ptr();
@@ -1017,13 +1294,13 @@ impl<D: Domain> DomainNodeRef<D> {
         })
     }
 
-    fn as_ptr(self) -> *mut DomainNode<D> {
+    fn as_ptr(self) -> *mut DomainNodeInner<D> {
         self.node.as_ptr()
     }
 
     fn next(self) -> Option<DomainNodeRef<D>> {
         // TODO
-        // SeqCst, see `DomainList::nodes_or_allocate`; with asymmetric barriers or without
+        // SeqCst, see `DomainState::nodes_or_allocate`; with asymmetric barriers or without
         // `SEQ_CST_LOAD_IS_FREE`, the heavy barrier or the SeqCst fence executed before the
         // reclamation's scan ensures it.
         let ordering = if D::ASYMMETRIC_BARRIERS || !SEQ_CST_LOAD_IS_FREE {
@@ -1103,24 +1380,43 @@ impl<D: Domain> DomainNodeRef<D> {
     ///
     /// # Safety
     ///
-    /// The node must be owned by the current thread (acquired and not released), and the
-    /// reference must not be used after its release.
-    pub unsafe fn reclamation_state(
+    /// The node must be owned by the current thread (acquired and not released).
+    pub(crate) unsafe fn reclamation_state(
         self,
-    ) -> &'static <D::Reclamation as DeferredReclamation>::NodeState
+    ) -> <D::Reclamation as DeferredReclamation>::NodeState
     where
         D::Reclamation: DeferredReclamation,
     {
         // SAFETY: same contract; the types are the same, see the blanket `private::Reclamation`
         #[allow(unused_unsafe)]
         unsafe {
-            &*node_field!(self.reclamation_state).get().cast()
+            *node_field!(self.reclamation_state).get().cast()
+        }
+    }
+
+    // TODO
+    /// Sets the state of the domain's reclamation stored in the node, see
+    /// [`DeferredReclamation::NodeState`].
+    ///
+    /// # Safety
+    ///
+    /// The node must be owned by the current thread (acquired and not released).
+    pub(crate) unsafe fn set_reclamation_state(
+        self,
+        state: <D::Reclamation as DeferredReclamation>::NodeState,
+    ) where
+        D::Reclamation: DeferredReclamation,
+    {
+        // SAFETY: same contract; the types are the same, see the blanket `private::Reclamation`
+        #[allow(unused_unsafe)]
+        unsafe {
+            *node_field!(self.reclamation_state).get().cast() = state;
         }
     }
 
     // TODO
     /// Returns whether the node's ring has retired Arcs to reclaim; only without owner nor
-    /// reclamation, e.g. for the `domain-gc` deallocation, see [`RetiredRingHeader::is_empty`].
+    /// reclamation, e.g. at the list's deallocation, see [`RetiredRingHeader::is_empty`].
     pub(crate) fn has_retired(self) -> bool {
         let ring = self
             .retired_ring()
@@ -1200,407 +1496,166 @@ impl<D: Domain> fmt::Debug for SlotRef<D> {
     }
 }
 
-// TODO
-/// Declares a domain using standard thread-local storage.
-///
-/// # Parameters
-///
-/// Optional parameters, in any order:
-/// - `slots`: the number of borrow slots, see [`Domain::BORROW_SLOT_COUNT`]; defaults to
-///   [`DEFAULT_BORROW_SLOT_COUNT`].
-/// - `synchronization`: see [`Domain::Synchronization`]; defaults to [`Sequential`].
-/// - `reclamation`: see [`Domain::Reclamation`]; defaults to [`Immediate`].
-///
-/// # Examples
-///
-/// ```rust
-/// # struct Membarrier;
-/// # unsafe impl hazarc::domain::AsymmetricBarriers for Membarrier {
-/// #     fn light_barrier() {
-/// #         unimplemented!()
-/// #     }
-/// #     fn heavy_barrier() {
-/// #         unimplemented!()
-/// #     }
-/// # }
-/// hazarc::domain!(pub(crate) MyDomain);
-/// hazarc::domain!(pub(crate) MyDomain2(slots = 2));
-/// hazarc::domain!(pub(crate) MyDomain3(slots = 2, synchronization = Membarrier));
-/// hazarc::domain!(pub(crate) MyDomain4(reclamation = hazarc::domain::ThresholdReclamation, slots = 2));
-/// hazarc::domain!(pub(crate) MyDomain5(reclamation = hazarc::domain::Immediate<true>));
-/// ```
-#[macro_export]
-macro_rules! domain {
-    ($(#[$attrs:meta])* $vis:vis $name:ident $(($($params:tt)*))?) => {
-        $crate::__domain_params!(__domain [$(#[$attrs])* $vis $name] [] $($($params)*)?);
-    };
-}
-
-// TODO
-/// Parses the parameters of domain macros, in any order, and calls the given macro with the
-/// domain's name followed by `(slots, synchronization, reclamation)`, using default
-/// values for the missing ones.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __domain_params {
-    ($macro:ident $prefix:tt $suffix:tt $($params:tt)*) => {
-        $crate::__domain_params!(@parse $macro $prefix $suffix [] [] [] $($params)*);
-    };
-    (@parse $macro:ident $prefix:tt $suffix:tt [] $synchronization:tt $reclamation:tt slots = $slots:expr $(, $($params:tt)*)?) => {
-        $crate::__domain_params!(@parse $macro $prefix $suffix [$slots] $synchronization $reclamation $($($params)*)?);
-    };
-    (@parse $macro:ident $prefix:tt $suffix:tt $slots:tt [] $reclamation:tt synchronization = $synchronization:ty $(, $($params:tt)*)?) => {
-        $crate::__domain_params!(@parse $macro $prefix $suffix $slots [$synchronization] $reclamation $($($params)*)?);
-    };
-    (@parse $macro:ident $prefix:tt $suffix:tt $slots:tt $synchronization:tt [] reclamation = $reclamation:ty $(, $($params:tt)*)?) => {
-        $crate::__domain_params!(@parse $macro $prefix $suffix $slots $synchronization [$reclamation] $($($params)*)?);
-    };
-    (@parse $macro:ident $prefix:tt $suffix:tt [] $synchronization:tt $reclamation:tt) => {
-        $crate::__domain_params!(@parse $macro $prefix $suffix [$crate::domain::DEFAULT_BORROW_SLOT_COUNT] $synchronization $reclamation);
-    };
-    (@parse $macro:ident $prefix:tt $suffix:tt $slots:tt [] $reclamation:tt) => {
-        $crate::__domain_params!(@parse $macro $prefix $suffix $slots [$crate::domain::Sequential] $reclamation);
-    };
-    (@parse $macro:ident $prefix:tt $suffix:tt $slots:tt $synchronization:tt []) => {
-        $crate::__domain_params!(@parse $macro $prefix $suffix $slots $synchronization [$crate::domain::Immediate]);
-    };
-    (@parse $macro:ident [$($prefix:tt)*] [$($suffix:tt)*] [$($slots:tt)+] [$($synchronization:tt)+] [$($reclamation:tt)+]) => {
-        $crate::$macro!($($prefix)* ($($slots)+, $($synchronization)+, $($reclamation)+) $($suffix)*);
-    };
-}
-
-#[doc(hidden)]
-pub use crossbeam_utils::CachePadded as __CachePadded;
-
 /// SeqCst loads are plain loads on x86, but not on other architectures (e.g. `ldar` on ARMv8,
 /// `hwsync` on POWER).
 pub(crate) const SEQ_CST_LOAD_IS_FREE: bool =
     cfg!(any(target_arch = "x86", target_arch = "x86_64"));
 
-/// Implements the domain's thread-local node storage, with `with_local` and `register_release`
-/// methods.
-///
-/// The node is stored in a destructor-less thread-local, so its access is not checked, and a
-/// second thread-local releases it when the thread exits.
-#[cfg(not(loom))]
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __thread_local_node {
-    ($name:ident) => {
-        impl $name {
-            #[doc(hidden)]
-            #[inline(always)]
-            fn with_local<R>(f: impl FnOnce(&::std::cell::Cell<::std::option::Option<$crate::domain::DomainNodeRef<Self>>>) -> R) -> R {
-                ::std::thread_local! {
-                    static LOCAL: ::std::cell::Cell<::std::option::Option<$crate::domain::DomainNodeRef<$name>>> = const { ::std::cell::Cell::new(None) };
-                }
-                LOCAL.with(f)
-            }
-            #[doc(hidden)]
-            fn register_release() {
-                struct NodeGuard;
-                impl Drop for NodeGuard {
-                    fn drop(&mut self) {
-                        <$name as $crate::domain::DomainExt>::release_thread_local_node();
-                    }
-                }
-                ::std::thread_local! {
-                    static GUARD: NodeGuard = const { NodeGuard };
-                }
-                GUARD.try_with(|_| ()).ok();
-            }
-        }
-    };
-}
-
-/// Implements the domain's thread-local node storage, with `with_local` and `register_release`
-/// methods.
-///
-/// Loom makes all thread-locals inaccessible before dropping them, so the node release cannot
-/// read another thread-local; a single thread-local releases the node in its destructor.
-#[cfg(loom)]
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __thread_local_node {
-    ($name:ident) => {
-        impl $name {
-            #[doc(hidden)]
-            fn with_local<R>(f: impl FnOnce(&::core::cell::Cell<::core::option::Option<$crate::domain::DomainNodeRef<Self>>>) -> R) -> R {
-                $crate::__loom::thread_local! {
-                    static LOCAL: $crate::domain::__LocalNode<$name> = $crate::domain::__LocalNode::default();
-                }
-                LOCAL.with(|local| f(&local.0))
-            }
-            #[doc(hidden)]
-            fn register_release() {}
-        }
-    };
-}
-
-/// Thread-local node releasing the node on drop, see `__thread_local_node`.
-#[cfg(loom)]
-#[doc(hidden)]
+/// Default domain with 32 borrow slots, [`Membarrier`]
+/// synchronization and [`ThresholdReclamation`]: the retired Arcs are reclaimed in the retiring
+/// thread, or by an executor, see
+/// [`DelegatedReclamation::set_executor`].
+#[cfg(feature = "default-domain")]
 #[derive(Debug)]
-pub struct __LocalNode<D: Domain>(pub Cell<Option<DomainNodeRef<D>>>);
+pub struct DefaultDomain;
 
-#[cfg(loom)]
-impl<D: Domain> Default for __LocalNode<D> {
-    fn default() -> Self {
-        Self(Cell::new(None))
-    }
-}
+#[cfg(feature = "default-domain")]
+impl Domain for DefaultDomain {
+    const BORROW_SLOT_COUNT: usize = 32;
+    type Synchronization = Membarrier;
+    type Reclamation = ThresholdReclamation;
+    #[cfg(not(loom))]
+    type NodeStorage = &'static std::thread::LocalKey<ManuallyDrop<Cell<Option<DomainNode<Self>>>>>;
+    #[cfg(loom)]
+    type NodeStorage = &'static loom::thread::LocalKey<Cell<Option<DomainNode<Self>>>>;
 
-#[cfg(loom)]
-impl<D: Domain> Drop for __LocalNode<D> {
-    fn drop(&mut self) {
-        if let Some(node) = self.0.take() {
-            unsafe { D::static_list().release_node(node) };
+    #[inline(always)]
+    fn state() -> &'static DomainState<Self> {
+        #[cfg(not(loom))]
+        static STATE: DomainState<DefaultDomain> = DomainState::new();
+        #[cfg(loom)]
+        loom::lazy_static! {
+            static ref STATE: DomainState<DefaultDomain> = DomainState::new();
         }
+        &STATE
     }
-}
 
-/// Returns the domain's static list, using loom's `lazy_static` with `cfg(loom)`.
-#[cfg(not(loom))]
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __static_list {
-    ($name:ident) => {{
+    // TODO
+    /// A const thread-local without destructor, so its access has no lazy initialization check,
+    /// released by the destructor of a second thread-local, see `on_thread_node_acquired`.
+    #[inline(always)]
+    fn thread_node_storage() -> Self::NodeStorage {
+        #[cfg(not(loom))]
+        std::thread_local! {
+            static NODE: ManuallyDrop<Cell<Option<DomainNode<DefaultDomain>>>> =
+                const { ManuallyDrop::new(Cell::new(None)) };
+        }
         // TODO
-        // The ongoing reclamation count and the retired stack may be accessed a lot in read-write.
-        // The padding is here rather than in `DomainList`, so a handwritten domain doesn't have to
-        // pay for it in static memory.
-        static LIST: $crate::domain::__CachePadded<$crate::domain::DomainList<$name>> =
-            $crate::domain::__CachePadded::new($crate::domain::DomainList::new());
-        &*LIST
-    }};
-}
-
-/// Returns the domain's static list, using loom's `lazy_static` with `cfg(loom)`.
-#[cfg(loom)]
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __static_list {
-    ($name:ident) => {{
-        $crate::__loom::lazy_static! {
-            static ref LIST: $crate::domain::DomainList<$name> = $crate::domain::DomainList::new();
+        // loom makes all thread-locals inaccessible before dropping them, so a single thread-local
+        // releases the node in its destructor.
+        #[cfg(loom)]
+        loom::thread_local! {
+            static NODE: Cell<Option<DomainNode<DefaultDomain>>> = Cell::new(None);
         }
-        &*LIST
-    }};
-}
+        &NODE
+    }
 
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __domain {
-    ($(#[$attrs:meta])* $vis:vis $name:ident($borrow_slot_count:expr, $synchronization:ty, $reclamation:ty)) => {
-        $(#[$attrs])*
-        #[derive(Debug)]
-        $vis struct $name;
-        $crate::__thread_local_node!($name);
-        unsafe impl $crate::domain::Domain for $name {
-            const BORROW_SLOT_COUNT: usize = $borrow_slot_count;
-            type Synchronization = $synchronization;
-            type Reclamation = $reclamation;
-            #[inline(always)]
-            fn static_list() -> &'static $crate::domain::DomainList<Self> {
-                $crate::__static_list!($name)
+    // TODO
+    /// Registers the release of the thread-local node at the thread's exit, through the destructor
+    /// of a thread-local, registered at its first access.
+    fn on_thread_node_acquired() {
+        #[cfg(not(loom))]
+        {
+            std::thread_local! {
+                static GUARD: crate::msrv::mem::DropGuard<(), fn(())> =
+                    const { crate::msrv::mem::DropGuard::new((), |_| DefaultDomain::release_thread_node()) };
             }
-            #[inline(always)]
-            fn get_thread_local_node() -> ::std::option::Option<$crate::domain::DomainNodeRef<Self>> {
-                $name::with_local(::std::cell::Cell::get)
-            }
-            unsafe fn set_thread_local_node(node: Option<$crate::domain::DomainNodeRef<Self>>) {
-                $name::with_local(|cell| cell.set(node));
-                $name::register_release();
-            }
+            GUARD.try_with(|_| ()).ok();
         }
-    };
+    }
 }
 
-/// Declares a domain using POSIX pthread API.
-///
-/// Parameters are the same as [`domain!`](crate::domain!).
-///
-/// # Examples
-///
-/// ```rust
-/// hazarc::pthread_domain!(pub(crate) MyDomain(slots = 2));
-/// ```
-///
-/// # Unsafe use
-///
-/// Pthread thread-local key requires an initial call to `pthread_key_create`, often synchronized
-/// with `pthread_once`. This is done in every `Domain` method of the generated domain, with a
-/// runtime cost.
-///
-/// It is possible to declare an unsafe domain skipping this call. However, it requires to call
-/// the generated `pthread_key_create` before any use of it.
-///
-/// ```rust
-/// // Requires to call `MyUnsafeDomain::pthread_key_create` before any use of it.
-/// hazarc::pthread_domain!(pub(crate) MyUnsafeDomain(slots = 2); unsafe { Self::pthread_key_already_created() });
-/// ```
-///
-/// *The purpose of this convoluted syntax is to trigger unsafe-related lints,
-/// like `clippy::undocumented_unsafe_blocks`. Any other expression than
-/// `Self::pthread_key_create()` and `Self::pthread_key_already_created()`
-/// will trigger a runtime panic.*
-#[cfg(all(feature = "pthread-domain", unix))]
-#[macro_export]
-macro_rules! pthread_domain {
-    ($(#[$attrs:meta])* $vis:vis $name:ident $(($($params:tt)*))?; $init:expr) => {
-        $crate::__domain_params!(__pthread_domain [$(#[$attrs])* $vis $name] [; $init] $($($params)*)?);
-    };
-    ($(#[$attrs:meta])* $vis:vis $name:ident $(($($params:tt)*))?) => {
-        $crate::__domain_params!(__pthread_domain [$(#[$attrs])* $vis $name] [; Self::pthread_key_create()] $($($params)*)?);
-    };
-}
-
-#[cfg(all(feature = "pthread-domain", unix))]
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __pthread_domain {
-    ($(#[$attrs:meta])* $vis:vis $name:ident($borrow_slot_count:expr, $synchronization:ty, $reclamation:ty); $init:expr) => {
-        $(#[$attrs])*
+// TODO
+/// Declares a test domain `$name`, with 2 borrow slots, `Sequential` synchronization, immediate
+/// reclamation, and a thread-local node in a `thread_local!` with a destructor.
+#[cfg(all(test, feature = "std", not(loom)))]
+macro_rules! test_domain {
+    ($name:ident) => {
         #[derive(Debug)]
-        $vis struct $name;
-        impl $name {
-            #[doc(hidden)]
-            #[inline(always)]
-            fn key() -> *mut $crate::libc::pthread_key_t {
-                static mut KEY: ::core::mem::MaybeUninit<$crate::libc::pthread_key_t> = core::mem::MaybeUninit::uninit();
-                #[allow(unused_unsafe)] // `addr_of_mut!` on a `static mut` is safe since 1.82
-                let key = unsafe { ::core::ptr::addr_of_mut!(KEY) };
-                key.cast()
-            }
-            #[inline(always)]
-            pub unsafe fn pthread_key_already_created() -> impl ::core::any::Any {
-                pub struct Created;
-                Created
-            }
-            #[inline]
-            pub fn pthread_key_create() -> impl ::core::any::Any {
-                unsafe extern "C" fn make_key() {
-                    unsafe extern "C" fn release_node(ptr: *mut $crate::libc::c_void) {
-                        if let Some(ptr) = ::core::ptr::NonNull::new(ptr) {
-                            let node = unsafe { $crate::domain::DomainNodeRef::from_raw(ptr.cast()) };
-                            unsafe { <$name as $crate::domain::Domain>::static_list().release_node(node) };
-                        }
+        struct $name;
+        const _: () = {
+            use core::{cell::Cell, mem::ManuallyDrop};
+
+            use crate::domain::*;
+            impl Domain for $name {
+                const BORROW_SLOT_COUNT: usize = 2;
+                type Synchronization = Sequential;
+                type Reclamation = Immediate;
+                type NodeStorage =
+                    &'static std::thread::LocalKey<ManuallyDrop<Cell<Option<DomainNode<Self>>>>>;
+                fn state() -> &'static DomainState<Self> {
+                    static STATE: DomainState<$name> = DomainState::new();
+                    &STATE
+                }
+                fn thread_node_storage() -> Self::NodeStorage {
+                    std::thread_local! {
+                        static NODE: ManuallyDrop<Cell<Option<DomainNode<$name>>>> =
+                            const { ManuallyDrop::new(Cell::new(None)) };
                     }
-                    unsafe { $crate::libc::pthread_key_create($name::key(), Some(release_node)) };
+                    &NODE
                 }
-                static mut KEY_ONCE: $crate::libc::pthread_once_t = $crate::libc::PTHREAD_ONCE_INIT;
-                #[allow(clippy::missing_transmute_annotations)] // signature is different across platforms
-                unsafe { $crate::libc::pthread_once(::core::ptr::addr_of_mut!(KEY_ONCE), ::core::mem::transmute(make_key as unsafe extern "C" fn())) };
-                unsafe { Self::pthread_key_already_created() }
-            }
-        }
-        unsafe impl $crate::domain::Domain for $name {
-            const BORROW_SLOT_COUNT: usize = $borrow_slot_count;
-            type Synchronization = $synchronization;
-            type Reclamation = $reclamation;
-            #[inline(always)]
-            fn static_list() -> &'static $crate::domain::DomainList<Self> {
-                $crate::__static_list!($name)
-            }
-            #[inline(always)]
-            fn get_thread_local_node() -> ::core::option::Option<$crate::domain::DomainNodeRef<Self>> {
-                fn type_id<T: ::core::any::Any>(_: T) -> ::core::any::TypeId {
-                    ::core::any::TypeId::of::<T>()
+                fn on_thread_node_acquired() {
+                    std::thread_local! {
+                        static GUARD: std::mem::DropGuard<(), fn(())> =
+                            std::mem::DropGuard::new((), |_| $name::release_thread_node());
+                    }
+                    GUARD.try_with(|_| ()).ok();
                 }
-                assert_eq!(type_id($init), type_id(unsafe { Self::pthread_key_already_created() }));
-                let ptr = unsafe { ::core::ptr::NonNull::new($crate::libc::pthread_getspecific(*Self::key())) }?;
-                Some(unsafe { $crate::domain::DomainNodeRef::from_raw(ptr.cast()) })
             }
-            unsafe fn set_thread_local_node(node: Option<$crate::domain::DomainNodeRef<Self>>) {
-                fn type_id<T: ::core::any::Any>(_: T) -> ::core::any::TypeId {
-                    ::core::any::TypeId::of::<T>()
-                }
-                assert_eq!(type_id($init), type_id(unsafe { Self::pthread_key_already_created() }));
-                let node_ptr = node.map_or(::core::ptr::null(), |n| n.into_raw().as_ptr().cast());
-                unsafe { $crate::libc::pthread_setspecific(*$name::key(), node_ptr) };
-            }
-        }
+        };
     };
 }
+#[cfg(all(test, feature = "std", not(loom)))]
+pub(crate) use test_domain;
 
-#[cfg(all(test, not(loom)))]
+#[cfg(all(test, feature = "std", not(loom)))]
 mod tests {
-    use crate::domain::{Domain, ListAccessGuard};
-    #[cfg(feature = "domain-gc")]
-    use crate::utils::NULL;
-    #[cfg(feature = "domain-gc")]
-    use crate::{loom::sync::atomic::Ordering::Relaxed, msrv::ptr};
+    use crate::domain::{Domain, DomainState};
 
     #[test]
     fn node_reuse() {
-        #[cfg(all(feature = "pthread-domain", unix))]
-        pthread_domain!(TestDomain(slots = 2));
-        #[cfg(not(all(feature = "pthread-domain", unix)))]
-        domain!(TestDomain(slots = 2));
-        let list = TestDomain::static_list();
-        let _guard = ListAccessGuard::new(list); // prevent gc
+        test_domain!(TestDomain);
+        let list = TestDomain::state();
         let node1 = list.acquire_node();
-        unsafe { list.release_node(node1) };
+        unsafe { node1.release() };
         let node2 = list.acquire_node();
         let node3 = list.acquire_node();
-        assert_eq!(node2.into_raw(), node1.into_raw());
-        assert_ne!(node3.into_raw(), node1.into_raw());
-        unsafe { list.release_node(node2) };
-        unsafe { list.release_node(node3) };
+        assert_eq!(node2.into_non_null(), node1.into_non_null());
+        assert_ne!(node3.into_non_null(), node1.into_non_null());
+        unsafe { node2.release() };
+        unsafe { node3.release() };
     }
 
     #[test]
-    fn reserve() {
-        #[cfg(all(feature = "pthread-domain", unix))]
-        pthread_domain!(TestDomain(slots = 2));
-        #[cfg(not(all(feature = "pthread-domain", unix)))]
-        domain!(TestDomain(slots = 2));
-        let list = TestDomain::static_list();
-        let _guard = ListAccessGuard::new(list); // prevent gc
+    fn preallocate_nodes() {
+        test_domain!(TestDomain);
+        let list = TestDomain::state();
         let node = list.acquire_node();
-        // The acquired node is counted in the reserved ones
-        list.reserve(4);
+        // The acquired node is counted in the preallocated ones
+        list.preallocate_nodes(4);
         assert_eq!(list.nodes().count(), 4);
-        unsafe { list.release_node(node) };
+        unsafe { node.release() };
     }
 
     #[test]
     fn deallocation() {
-        #[cfg(all(feature = "pthread-domain", unix))]
-        pthread_domain!(TestDomain(slots = 2));
-        #[cfg(not(all(feature = "pthread-domain", unix)))]
-        domain!(TestDomain(slots = 2));
-        let list = TestDomain::static_list();
-        let guard = ListAccessGuard::new(list); // prevent gc
+        test_domain!(TestDomain);
+        let list = TestDomain::state();
         let node = list.acquire_node();
-        unsafe { list.release_node(node) };
+        unsafe { node.release() };
         assert_eq!(list.nodes().count(), 1);
-        drop(guard);
-        #[cfg(not(feature = "domain-gc"))]
-        unsafe {
-            list.deallocate();
-        }
+        unsafe { list.deallocate() };
         assert_eq!(list.nodes().count(), 0);
     }
 
-    /// A released node with a borrow must not be deallocated by the GC.
-    #[cfg(feature = "domain-gc")]
     #[test]
-    fn no_deallocation_with_borrow() {
-        #[cfg(all(feature = "pthread-domain", unix))]
-        pthread_domain!(TestDomain(slots = 1));
-        #[cfg(not(all(feature = "pthread-domain", unix)))]
-        domain!(TestDomain(slots = 1));
-        let list = TestDomain::static_list();
-        let node = list.acquire_node();
-        let slot = node.borrow_slots().next().unwrap();
-        slot.store(ptr::without_provenance_mut(4), Relaxed);
-        // The release triggers the GC
-        unsafe { list.release_node(node) };
-        // The count triggers the GC again when its list access guard is dropped
-        assert_eq!(list.nodes().count(), 1);
-        slot.store(NULL, Relaxed);
-        unsafe { list.release_node(list.acquire_node()) };
-        assert_eq!(list.nodes().count(), 0);
+    #[should_panic]
+    fn single_state_per_domain() {
+        test_domain!(TestDomain);
+        static OTHER: DomainState<TestDomain> = DomainState::new();
+        std::thread::scope(|s| {
+            s.spawn(|| TestDomain::state().preallocate_nodes(1));
+            s.spawn(|| OTHER.preallocate_nodes(1));
+        });
     }
 }

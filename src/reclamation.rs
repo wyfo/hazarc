@@ -16,9 +16,7 @@ use crate::msrv::{prelude::*, StrictProvenance, VecExt};
 use crate::{
     arc::{ArcPtr, ArcPtrExt, DropVTable},
     atomic::{AtomicArcPtr, StableAtomicArcRef, INVALIDATED, LOADING},
-    domain::{
-        private, Domain, DomainExt, DomainNodeRef, PrivateDomainExt, SlotRef, SEQ_CST_LOAD_IS_FREE,
-    },
+    domain::{private, Domain, DomainNodeRef, PrivateDomainExt, SlotRef, SEQ_CST_LOAD_IS_FREE},
     loom::sync::atomic::{
         fence, AtomicUsize, Ordering,
         Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
@@ -32,7 +30,7 @@ use crate::{
 /// [`AtomicArcPtr::swap`] and the other writes, see [`Reclamation::Swapped`].
 ///
 /// The Arc may still be borrowed by previous loads, so it is retired when dropped, its reclamation
-/// being deferred and delegated to [`DomainExt::reclaim`].
+/// being deferred and delegated to [`DomainExt::reclaim`](crate::domain::DomainExt::reclaim).
 ///
 /// [`Reclamation::Swapped`]: crate::domain::Reclamation::Swapped
 /// [`DeferredReclamation`]: crate::domain::DeferredReclamation
@@ -221,7 +219,14 @@ impl<D: Domain> Retired<D> {
     /// Retires the Arc, to be reclaimed by [`RetiredList::reclaim`]: it is written in the ring of
     /// the thread-local node, see [`RetiredRing`], and the reclamation instance is notified.
     pub(crate) fn retire(self) {
-        let node = D::get_or_acquire_thread_local_node();
+        self.retire_in(D::acquired_thread_node());
+        private::Reclamation::on_retire::<D>(&D::state().reclamation);
+    }
+
+    // TODO
+    /// See [`retire`](Self::retire), with the thread-local node.
+    #[inline(always)]
+    fn retire_in(self, node: DomainNodeRef<D>) {
         // TODO
         // Relaxed, as only the owner replaces the ring; a acquired ring is still written, after the
         // entries handled by the reclamation.
@@ -284,7 +289,6 @@ impl<D: Domain> Retired<D> {
             // SAFETY: the node is owned by the current thread, with its ring
             _ => unsafe { self.retire_full(node, ptr) },
         }
-        private::Reclamation::on_retire::<D>(&D::static_list().reclamation);
     }
 
     // TODO
@@ -337,9 +341,9 @@ impl<D: Domain> Retired<D> {
 }
 
 // TODO
-/// The result of a reclamation of the retired Arcs, see [`DomainList::reclaim`].
+/// The result of a reclamation of the retired Arcs, see [`DomainExt::reclaim`].
 ///
-/// [`DomainList::reclaim`]: crate::domain::DomainList::reclaim
+/// [`DomainExt::reclaim`]: crate::domain::DomainExt::reclaim
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ReclamationResult {
     // TODO
@@ -392,7 +396,7 @@ impl RetiredRingHeader {
     // TODO
     /// Returns whether the ring has no entry to handle.
     ///
-    /// Only meaningful without owner nor reclamation, e.g. for the `domain-gc` deallocation.
+    /// Only meaningful without owner nor reclamation, e.g. at the list's deallocation.
     pub(crate) fn is_empty(&self) -> bool {
         self.head.load(Relaxed) == self.tail.load(Relaxed)
     }
@@ -629,7 +633,7 @@ impl<D: Domain> Drop for AcquiredRing<D> {
             index = index.wrapping_add(1);
         }
         if !entries.is_empty() {
-            let remaining = &D::static_list().retired_list().remaining;
+            let remaining = &D::state().retired_list().remaining;
             remaining.merge(entries, REQUIRES_SYNCHRONIZATION);
         }
         // SAFETY: the ring is owned, and no longer accessed; the handle is not used after
@@ -667,7 +671,7 @@ pub(crate) fn scan_domain<D: Domain>(
     if synchronize {
         if D::ASYMMETRIC_BARRIERS {
             if D::RELEASING_FLAG {
-                _guard = Some(D::static_list().ongoing_reclamation_guard());
+                _guard = Some(D::state().ongoing_reclamation_guard());
             }
             D::heavy_barrier();
         } else if !SEQ_CST_LOAD_IS_FREE {
@@ -677,7 +681,7 @@ pub(crate) fn scan_domain<D: Domain>(
             fence(SeqCst);
         }
     }
-    for node in D::static_list().nodes() {
+    for node in D::state().nodes() {
         #[cfg(any(not(target_pointer_width = "64"), hazarc_test_generation_wrap))]
         // TODO
         // Pending loads are only identified by a synchronized scan, see `loading_atomic_arc`
@@ -884,7 +888,7 @@ impl<D: Domain> RetiredList<D> {
     /// (an acquired one counts as empty, as its entries are being reclaimed).
     pub(crate) fn is_empty(&self) -> bool {
         self.remaining.is_empty()
-            && D::static_list().nodes().all(|node| {
+            && D::state().nodes().all(|node| {
                 if D::ASYMMETRIC_BARRIERS {
                     let ring = node.retired_ring().load(Relaxed);
                     !ring.has_flag(NON_EMPTY) || ring.has_flag(ACQUIRED)
@@ -898,13 +902,8 @@ impl<D: Domain> RetiredList<D> {
     /// Acquires the rings of the nodes, scans the domain's slots, drops the Arcs which are not
     /// borrowed, and keeps the others with the remaining Arcs.
     pub(crate) fn reclaim(&self) -> ReclamationResult {
-        // TODO
-        // The node iterator is kept alive until the end, so the nodes are not deallocated by the GC
-        // before the acquired rings are released (declared before them, so dropped after), nor
-        // the slots of the pending loads before they are helped or invalidated.
-        let mut nodes = D::static_list().nodes();
         let mut acquired = Vec::new();
-        for node in nodes.by_ref() {
+        for node in D::state().nodes() {
             if let Some(ring) = acquire_ring(node) {
                 acquired.push(ring);
             }
@@ -1027,7 +1026,7 @@ impl<D: Domain> RetiredList<D> {
         // Counted as retired, see `Retired::retire`
         for clone in clones {
             remaining.push(clone);
-            private::Reclamation::on_retire::<D>(&D::static_list().reclamation);
+            private::Reclamation::on_retire::<D>(&D::state().reclamation);
         }
         ReclamationResult {
             reclaimed,

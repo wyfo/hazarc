@@ -101,9 +101,23 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
         }
         debug_assert!(!ptr.is_null());
         debug_assert_eq!(ptr.tag(), 0, "`ArcPtr` pointers must be aligned to 4");
-        let Some(node) = D::get_thread_local_node() else {
+        let Some(node) = D::thread_node() else {
             return self.load_acquire_node::<INTO_OWNED>(ptr);
         };
+        self.load_with_node::<INTO_OWNED>(ptr, node)
+    }
+
+    #[cold]
+    fn load_acquire_node<const INTO_OWNED: bool>(&self, ptr: *mut ()) -> ArcPtrBorrow<A, D> {
+        self.load_with_node::<INTO_OWNED>(ptr, D::acquired_thread_node())
+    }
+
+    #[inline(always)]
+    fn load_with_node<const INTO_OWNED: bool>(
+        &self,
+        ptr: *mut (),
+        node: DomainNodeRef<D>,
+    ) -> ArcPtrBorrow<A, D> {
         if INTO_OWNED || D::BORROW_SLOT_COUNT == 0 {
             return self.load_with_slot(ptr, node, node.extra_slot());
         }
@@ -115,13 +129,6 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
             return self.load_find_available_slot(ptr, node);
         }
         self.load_with_slot(ptr, node, slot)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn load_acquire_node<const INTO_OWNED: bool>(&self, ptr: *mut ()) -> ArcPtrBorrow<A, D> {
-        D::get_or_acquire_thread_local_node();
-        self.load_impl::<INTO_OWNED>(ptr)
     }
 
     #[inline(always)]
@@ -162,7 +169,6 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
     }
 
     #[cold]
-    #[inline(never)]
     fn load_find_available_slot(&self, ptr: *mut (), node: DomainNodeRef<D>) -> ArcPtrBorrow<A, D> {
         let slot = (node.borrow_slots().take(D::BORROW_SLOT_COUNT))
             // Acquire, see `load_impl`
@@ -180,7 +186,6 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
     }
 
     #[cold]
-    #[inline(never)]
     fn load_slow(
         &self,
         ptr: *mut (),
@@ -282,7 +287,7 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
         // release, which could reenter `load`.
         #[cfg(any(not(target_pointer_width = "64"), hazarc_test_generation_wrap))]
         if D::LOADING_GENERATION && node.next_loading_generation().get() == 0 {
-            D::release_thread_local_node();
+            D::release_thread_node();
         }
         if outdated_or_upgraded != ptr {
             // Acquire, so the ownership transfer happens before the release
@@ -907,7 +912,7 @@ impl<A: ArcPtr, D: Domain> Drop for ArcPtrBorrow<A, D> {
                 // The flag is reset by the next load using the slot.
                 slot.releasing().store(true, Release);
                 D::light_barrier();
-                if !D::static_list().has_ongoing_reclamations() {
+                if !D::state().has_ongoing_reclamations() {
                     let slot_ptr = slot.load(Relaxed);
                     // Release, so a load reusing the slot in another thread resets the releasing
                     // flag after it has been set.
@@ -1152,8 +1157,7 @@ stable_atomic_arc_ref_smart_pointer!(
 ///
 /// ```rust
 /// # use std::sync::Arc;
-/// # hazarc::domain!(Domain(reclamation = hazarc::domain::ThresholdReclamation));
-/// # type AtomicArc<T> = hazarc::AtomicArc<T, Domain>;
+/// # use hazarc::AtomicArc;
 /// struct Config {
 ///     inner: AtomicArc<usize>,
 /// }
@@ -1176,8 +1180,7 @@ stable_atomic_arc_ref_smart_pointer!(
 ///
 /// ```rust,compile_fail
 /// # use std::sync::Arc;
-/// # hazarc::domain!(Domain);
-/// # type AtomicArc<T> = hazarc::AtomicArc<T, Domain>;
+/// # use hazarc::AtomicArc;
 /// struct Config {
 ///     inner: AtomicArc<usize>,
 /// }

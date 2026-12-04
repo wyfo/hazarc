@@ -15,6 +15,23 @@ impl<T> OptionExt<T> for Option<T> {
     }
 }
 
+// TODO
+// Unstable: `Option<NonNull<T>>::or_null` (accepted, not implemented yet)
+#[allow(dead_code)]
+pub(crate) trait OptionNonNullExt<T> {
+    fn or_null(self) -> *mut T;
+}
+
+impl<T> OptionNonNullExt<T> for Option<ptr::NonNull<T>> {
+    #[inline(always)]
+    fn or_null(self) -> *mut T {
+        match self {
+            Some(ptr) => ptr.as_ptr(),
+            None => ptr::null_mut(),
+        }
+    }
+}
+
 // 1.76: `Result::inspect`
 #[allow(dead_code)]
 pub(crate) trait ResultExt<T, E>: Sized {

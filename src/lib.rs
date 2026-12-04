@@ -52,12 +52,30 @@
 //!
 //! use alloc::sync::Arc;
 //!
-//! use hazarc::{domain::Domain, AtomicArc};
+//! use hazarc::{
+//!     domain::{Domain, DomainExt, DomainState, Immediate, Sequential},
+//!     pthread::{PthreadKey, PthreadKeyCreated},
+//!     AtomicArc,
+//! };
 //!
-//! hazarc::pthread_domain!(NoStdDomain(slots = 2));
+//! struct NoStdDomain;
+//! impl Domain for NoStdDomain {
+//!     const BORROW_SLOT_COUNT: usize = 2;
+//!     type Synchronization = Sequential;
+//!     type Reclamation = Immediate;
+//!     type NodeStorage = PthreadKeyCreated<Self>;
+//!     fn state() -> &'static DomainState<Self> {
+//!         static STATE: DomainState<NoStdDomain> = DomainState::new();
+//!         &STATE
+//!     }
+//!     fn thread_node_storage() -> Self::NodeStorage {
+//!         static KEY: PthreadKey<NoStdDomain> = PthreadKey::new();
+//!         KEY.create()
+//!     }
+//! }
 //! fn register_domain_cleanup() {
 //!     extern "C" fn deallocate_domain() {
-//!         unsafe { NoStdDomain::static_list().deallocate() };
+//!         unsafe { NoStdDomain::deallocate() };
 //!     }
 //!     unsafe { libc::atexit(deallocate_domain) };
 //! }
@@ -80,11 +98,12 @@
 //!
 //! - `default-domain` *(enabled by default)*: provides a default domain parameter to [`AtomicArc`]
 //!   using standard thread-local storage.
-//! - `domain-gc`: enables automatic domain deallocation.
+// TODO
+//! - `std`: implements [`DomainNodeStorage`](domain::DomainNodeStorage) for std thread-locals.
 //! - `membarrier`: enables `domain::Membarrier` synchronization, using process-wide memory barriers
 //!   (Linux, Android, FreeBSD, Windows and Apple platforms only; on ARM, only AArch64 with `rcpc`).
-//! - `pthread-domain`: enables the `pthread_domain!` macro for `no_std` environments using
-//!   POSIX pthread thread-local storage (Unix only).
+//! - `pthread-domain`: enables the `pthread` module, a thread-local node storage for `no_std`
+//!   environments using POSIX pthread thread-local storage (Unix only).
 //! - `serde`: enables `serde` support.
 //! - `triomphe`: enables [`triomphe::Arc`](https://docs.rs/triomphe/latest/triomphe/struct.Arc.html) support.
 // TODO
@@ -140,7 +159,7 @@
 //! Retired Arcs are reclaimed according to the [`DeferredReclamation`]: above a threshold of
 //! retired Arcs, in the retiring thread or by a background task, with [`ThresholdReclamation`] (the reclamation of
 //! the default domain), or as implemented by a custom one, e.g. only explicitly with
-//! [`DomainList::reclaim`]. The ones still borrowed stay retired until a further
+//! [`DomainExt::reclaim`]. The ones still borrowed stay retired until a further
 //! reclamation, so a long-lived borrow delays their drop, and they accumulate if there is no
 //! reclamation.
 //!
@@ -155,7 +174,7 @@
 //! [`swap`]: atomic::AtomicArcPtr::swap
 //! [`Swapped`]: atomic::Swapped
 //! [`DomainExt::Swapped`]: domain::DomainExt::Swapped
-//! [`DomainList::reclaim`]: domain::DomainList::reclaim
+//! [`DomainExt::reclaim`]: domain::DomainExt::reclaim
 //!
 //! # Wait-freedom
 //!
@@ -167,10 +186,11 @@
 //! inserted in the domain's global list on first access. As a consequence, the first
 //! `AtomicArc::load` for a given domain may not be wait-free.
 //!
-//! It is however possible to [access the thread-local node] explicitly before using `AtomicArc`,
-//! making all subsequent accesses wait-free. Another solution is to pre-allocate the number of
-//! nodes required by the program. In that case, insertion into the domain's global list is bounded
-//! by the number of allocated nodes, and thread-local accesses are wait-free.
+//! It is however possible to [acquire the thread-local node] explicitly, with
+//! `D::acquire_thread_node()`, before using `AtomicArc`, making all subsequent accesses
+//! wait-free. Another solution is to pre-allocate the number of nodes required by the program.
+//! In that case, insertion into the domain's global list is bounded by the number of allocated
+//! nodes, and thread-local accesses are wait-free.
 //!
 //! #### Detached reclamation
 //!
@@ -210,14 +230,14 @@
 //! thread-local node, allocated at the first retire with a capacity of 8; a ring of twice the
 //! capacity is allocated when it is full.
 //!
-//! [access the thread-local node]: domain::DomainExt::get_or_acquire_thread_local_node
+//! [acquire the thread-local node]: domain::DomainExt::acquire_thread_node
 //! [`ArcPtr`]: arc::ArcPtr
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
 #![no_std]
 extern crate alloc;
 #[cfg(any(
-    feature = "default-domain",
+    feature = "std",
     feature = "membarrier",
     feature = "thread-executor",
     feature = "tokio-executor",
@@ -233,6 +253,8 @@ mod executor;
 mod loom;
 #[cfg(feature = "membarrier")]
 mod membarrier;
+#[cfg(all(feature = "pthread-domain", unix))]
+pub mod pthread;
 mod reclamation;
 mod threshold_reclamation;
 #[cfg(all(hazarc_assume_membarrier, not(feature = "membarrier")))]
@@ -243,23 +265,7 @@ mod serde;
 mod utils;
 
 #[cfg(feature = "default-domain")]
-domain! {
-    #[cfg(feature = "default-domain")]
-    /// Default domain with [`DEFAULT_BORROW_SLOT_COUNT`](domain::DEFAULT_BORROW_SLOT_COUNT)
-    /// borrow slots, [`Membarrier`](domain::Membarrier) synchronization and
-    /// [`ThresholdReclamation`](domain::ThresholdReclamation): the retired Arcs are reclaimed in the retiring thread,
-    /// or by an executor, see [`DelegatedReclamation::set_executor`](domain::DelegatedReclamation::set_executor).
-    pub DefaultDomain(
-        synchronization = domain::Membarrier,
-        reclamation = domain::ThresholdReclamation
-    )
-}
-#[cfg(loom)]
-#[doc(hidden)]
-pub use ::loom as __loom;
-#[cfg(all(feature = "pthread-domain", unix))]
-#[doc(hidden)]
-pub use libc;
+pub use domain::DefaultDomain;
 
 /// Alias for `AtomicArcPtr<Arc<T>>`
 #[cfg(target_has_atomic = "ptr")]

@@ -1,20 +1,76 @@
-use std::{any::TypeId, borrow::Borrow, mem::ManuallyDrop, ptr, sync::Arc as StdArc};
+use std::{
+    any::TypeId, borrow::Borrow, cell::Cell as StdCell, mem::ManuallyDrop, ptr, sync::Arc as StdArc,
+};
 
 #[cfg(all(feature = "membarrier", not(miri), not(loom)))]
 use hazarc::domain::Membarrier as TestBarriers;
 use hazarc::{
     arc::ArcPtr,
     atomic::{ArcPtrBorrow, AtomicArcPtr},
-    domain::{Domain, DomainExt, Immediate, Reclaimable},
+    domain::{Domain, DomainExt, DomainNode, DomainState, Immediate, Reclaimable},
 };
 use rstest::rstest;
 
-use crate::loom::{model, thread, Arc, Cell, ModelDomain, USE_RESERVED_NODES};
+use crate::loom::{disable_reserved_nodes, model, thread, Arc, Cell, ModelDomain};
 
 mod loom;
 
 type AtomicArc<T, D> = AtomicArcPtr<Arc<T>, D>;
 type AtomicOptionArc<T, D> = AtomicArcPtr<Option<Arc<T>>, D>;
+
+// TODO
+/// Declares the domain `TestDomain`, whose thread-local node is a thread-local with a destructor;
+/// under loom, [`model`] installs in it the node reserved for each spawned thread.
+macro_rules! test_domain {
+    ($slots:literal, $synchronization:ty, $reclamation:ty) => {
+        #[derive(Debug)]
+        struct TestDomain;
+        impl Domain for TestDomain {
+            const BORROW_SLOT_COUNT: usize = $slots;
+            type Synchronization = $synchronization;
+            type Reclamation = $reclamation;
+            fn state() -> &'static DomainState<Self> {
+                #[cfg(not(loom))]
+                static STATE: DomainState<TestDomain> = DomainState::new();
+                #[cfg(loom)]
+                ::loom::lazy_static! {
+                    static ref STATE: DomainState<TestDomain> = DomainState::new();
+                }
+                &STATE
+            }
+            #[cfg(not(loom))]
+            type NodeStorage =
+                &'static std::thread::LocalKey<ManuallyDrop<StdCell<Option<DomainNode<Self>>>>>;
+            #[cfg(loom)]
+            type NodeStorage = &'static ::loom::thread::LocalKey<StdCell<Option<DomainNode<Self>>>>;
+            fn thread_node_storage() -> Self::NodeStorage {
+                #[cfg(not(loom))]
+                std::thread_local! {
+                    static NODE: ManuallyDrop<StdCell<Option<DomainNode<TestDomain>>>> =
+                        const { ManuallyDrop::new(StdCell::new(None)) };
+                }
+                // TODO
+                // loom makes all thread-locals inaccessible before dropping them, so the node is
+                // released by its own destructor.
+                #[cfg(loom)]
+                ::loom::thread_local! {
+                    static NODE: StdCell<Option<DomainNode<TestDomain>>> = StdCell::new(None);
+                }
+                &NODE
+            }
+            fn on_thread_node_acquired() {
+                #[cfg(not(loom))]
+                {
+                    std::thread_local! {
+                        static GUARD: std::mem::DropGuard<(), fn(())> =
+                            std::mem::DropGuard::new((), |_| TestDomain::release_thread_node());
+                    }
+                    GUARD.try_with(|_| ()).ok();
+                }
+            }
+        }
+    };
+}
 
 // TODO
 /// Implements [`ModelDomain`] with immediate reclamation.
@@ -67,10 +123,7 @@ macro_rules! deferred_model_domain {
 /// Creates isolated domains per tests, using deferred reclamation.
 macro_rules! d {
     ($slots:literal) => {{
-        hazarc::domain!(TestDomain(
-            slots = $slots,
-            reclamation = crate::TestReclamation
-        ));
+        test_domain!($slots, hazarc::domain::Sequential, crate::TestReclamation);
         deferred_model_domain!(TestDomain);
         TestDomain
     }};
@@ -111,11 +164,7 @@ unsafe impl hazarc::domain::AsymmetricBarriers for TestBarriers {
 /// deferred reclamation.
 macro_rules! dm {
     ($slots:literal) => {{
-        hazarc::domain!(TestDomain(
-            slots = $slots,
-            synchronization = crate::TestBarriers,
-            reclamation = crate::TestReclamation
-        ));
+        test_domain!($slots, crate::TestBarriers, crate::TestReclamation);
         deferred_model_domain!(TestDomain);
         TestDomain
     }};
@@ -132,10 +181,11 @@ macro_rules! di {
         di!($slots, true)
     };
     ($slots:literal, $serialized:literal) => {{
-        hazarc::domain!(TestDomain(
-            slots = $slots,
-            reclamation = hazarc::domain::Immediate<$serialized>
-        ));
+        test_domain!(
+            $slots,
+            hazarc::domain::Sequential,
+            hazarc::domain::Immediate<$serialized>
+        );
         immediate_model_domain!(TestDomain);
         TestDomain
     }};
@@ -152,11 +202,11 @@ macro_rules! dim {
         dim!($slots, true)
     };
     ($slots:literal, $serialized:literal) => {{
-        hazarc::domain!(TestDomain(
-            slots = $slots,
-            synchronization = crate::TestBarriers,
-            reclamation = hazarc::domain::Immediate<$serialized>
-        ));
+        test_domain!(
+            $slots,
+            crate::TestBarriers,
+            hazarc::domain::Immediate<$serialized>
+        );
         immediate_model_domain!(TestDomain);
         TestDomain
     }};
@@ -254,7 +304,7 @@ fn concurrent_node_allocation<D: ModelDomain>(#[values(d!(1), dm!(1), di!(1), di
 where
     Arc<usize>: Reclaimable<D::Reclamation>,
 {
-    USE_RESERVED_NODES.with(|use_reserved| use_reserved.set(false));
+    disable_reserved_nodes();
     model::<D>(|| {
         let check_borrow = |b: &usize| assert!([0, 1].contains(b));
         let atomic_arc = AtomicArc::<usize, D>::new(Arc::new(0));
@@ -571,11 +621,11 @@ fn reuse_slot_dropped_in_another_thread<D: ModelDomain>(
 {
     // TODO
     // The node released by the main thread is reused by a spawned one
-    USE_RESERVED_NODES.with(|use_reserved| use_reserved.set(false));
+    disable_reserved_nodes();
     model::<D>(|| {
         // TODO
         // Allocated before the threads, which still acquire and release them
-        D::static_list().reserve(3);
+        D::preallocate_nodes(3);
         let atomic_arc = AtomicArc::<WriteOnDrop, D>::new(Arc::new(WriteOnDrop::new()));
         let borrow = atomic_arc.load();
         // Wrap the round-robin around, so the next load reuses the slot of `borrow`
@@ -583,7 +633,7 @@ fn reuse_slot_dropped_in_another_thread<D: ModelDomain>(
             drop(atomic_arc.load());
         }
         // The node is reused by the next loading thread
-        D::release_thread_local_node();
+        D::release_thread_node();
         thread::scope(|s| {
             s.spawn(move || drop(borrow));
             s.spawn(|| {
@@ -610,7 +660,7 @@ fn reused_slot_borrow_happens_before_drop<D: ModelDomain>(
     let other = AtomicArc::<usize, D>::new(Arc::new(0));
     let borrow = atomic_arc.load();
     // The node is reused by the next loading thread
-    D::release_thread_local_node();
+    D::release_thread_node();
     // Relaxed flags, so the threads are ordered without being synchronized
     let wait = |flag: &AtomicBool| {
         while !flag.load(Relaxed) {
@@ -642,8 +692,9 @@ fn reused_slot_borrow_happens_before_drop<D: ModelDomain>(
     });
 }
 
-/// With `domain-gc`, the borrow's node may be deallocated right after its slot is reset, while the
-/// guard drop still holds a reference to the slot.
+// TODO
+/// The drop of an `AtomicArc` concurrent with the drop of a borrow of its Arc, in another thread
+/// than the one which loaded it.
 #[rstest]
 fn drop_atomic_arc_concurrent_borrow_drop<D: ModelDomain>(
     #[values(d!(1), dm!(1), di!(1), dim!(1))] _domain: D,
@@ -652,14 +703,14 @@ fn drop_atomic_arc_concurrent_borrow_drop<D: ModelDomain>(
 {
     // TODO
     // The node released by the main thread is reused by a spawned one
-    USE_RESERVED_NODES.with(|use_reserved| use_reserved.set(false));
+    disable_reserved_nodes();
     model::<D>(|| {
         // TODO
         // Allocated before the threads, which still acquire and release them
-        D::static_list().reserve(3);
+        D::preallocate_nodes(3);
         let atomic_arc = AtomicArc::<WriteOnDrop, D>::new(Arc::new(WriteOnDrop::new()));
         let borrow = atomic_arc.load();
-        D::release_thread_local_node();
+        D::release_thread_node();
         thread::scope(|s| {
             s.spawn(move || drop(atomic_arc));
             s.spawn(move || {
@@ -846,28 +897,6 @@ fn unvalidated_transferred_borrow<D: ModelDomain<Reclamation = Immediate>>(
     });
 }
 
-/// The domain GC, triggered by the release of the reader's node at the end of its thread, must
-/// not deallocate the nodes while the writer traverses them.
-#[cfg(feature = "domain-gc")]
-#[rstest]
-fn gc_concurrent_write<D: ModelDomain>(
-    #[values(d!(1), dm!(1), di!(1), dim!(1))] _domain: D,
-    #[values(false, true)] retire_static: bool,
-) where
-    Arc<usize>: Reclaimable<D::Reclamation>,
-{
-    skip_unsupported_immediate!(D, retire_static);
-    model::<D>(move || {
-        let atomic_arc = StdArc::new(AtomicArc::<usize, D>::new(Arc::new(0)));
-        thread::scope(|s| {
-            s.spawn(|| drop(atomic_arc.load()));
-            s.spawn_reclaimed::<D, _>(|| {
-                atomic_arc.store2(Arc::new(1), retire_static);
-            });
-        });
-    });
-}
-
 // TODO
 /// If a swap panics during the scan, the old Arc must not be dropped, as borrows may not have
 /// been upgraded yet.
@@ -875,37 +904,41 @@ fn gc_concurrent_write<D: ModelDomain>(
 #[test]
 fn panic_during_write_scan() {
     use std::{
-        cell::Cell,
         panic,
         sync::atomic::{AtomicUsize, Ordering::Relaxed},
     };
 
-    use hazarc::domain::{Domain, DomainList, DomainNodeRef};
-
     // TODO
-    /// Isolated domain with one borrow slot, whose `static_list` panics on its second call, i.e.
+    /// Isolated domain with one borrow slot, whose `state` panics on its second call, i.e.
     /// at the beginning of the first swap scan following the first load.
     struct PanickingDomain;
-    thread_local! {
-        static LOCAL: Cell<Option<DomainNodeRef<PanickingDomain>>> = const { Cell::new(None) };
-    }
-    unsafe impl Domain for PanickingDomain {
+    impl Domain for PanickingDomain {
         const BORROW_SLOT_COUNT: usize = 1;
         type Synchronization = hazarc::domain::Sequential;
         type Reclamation = hazarc::domain::Immediate;
-        fn static_list() -> &'static DomainList<Self> {
+        fn state() -> &'static DomainState<Self> {
             static CALLS: AtomicUsize = AtomicUsize::new(0);
-            static LIST: DomainList<PanickingDomain> = DomainList::new();
+            static LIST: DomainState<PanickingDomain> = DomainState::new();
             if CALLS.fetch_add(1, Relaxed) == 1 {
-                panic!("static list access");
+                panic!("domain state access");
             }
             &LIST
         }
-        fn get_thread_local_node() -> Option<DomainNodeRef<Self>> {
-            LOCAL.with(Cell::get)
+        type NodeStorage =
+            &'static std::thread::LocalKey<ManuallyDrop<StdCell<Option<DomainNode<Self>>>>>;
+        fn thread_node_storage() -> Self::NodeStorage {
+            thread_local! {
+                static NODE: ManuallyDrop<StdCell<Option<DomainNode<PanickingDomain>>>> =
+                    const { ManuallyDrop::new(StdCell::new(None)) };
+            }
+            &NODE
         }
-        unsafe fn set_thread_local_node(node: Option<DomainNodeRef<Self>>) {
-            LOCAL.with(|local| local.set(node));
+        fn on_thread_node_acquired() {
+            thread_local! {
+                static GUARD: std::mem::DropGuard<(), fn(())> =
+                    std::mem::DropGuard::new((), |_| PanickingDomain::release_thread_node());
+            }
+            GUARD.try_with(|_| ()).ok();
         }
     }
 

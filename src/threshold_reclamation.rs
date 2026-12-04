@@ -2,7 +2,7 @@
 //! Default reclamation of the retired Arcs, in the retiring thread, or by an executor.
 
 use core::{
-    cell::{Cell, UnsafeCell},
+    cell::UnsafeCell,
     mem::MaybeUninit,
     sync::atomic::{
         fence, AtomicBool, AtomicUsize,
@@ -143,18 +143,15 @@ impl<const MONOTONIC_STATIC_WRITES: bool> ThresholdReclamation<MONOTONIC_STATIC_
         // In-thread reclamation, or, if the thread is already reclaiming in the domain (the
         // drops of the reclaimed Arcs may retire and request reclamations), makes it reclaim again
         // after, through the state in the thread's node, as folly's `hazptr_inline_executor_add`
-        // SAFETY: the thread-local node is owned by the current thread, and the reference is not
-        // used after the reclamation
-        let state = unsafe { D::get_or_acquire_thread_local_node().reclamation_state() };
-        if state.get() != IN_THREAD_IDLE {
-            state.set(IN_THREAD_PENDING);
+        if D::get_thread_reclamation_state() != IN_THREAD_IDLE {
+            D::set_thread_reclamation_state(IN_THREAD_PENDING);
             return;
         }
-        let _idle = defer(|| state.set(IN_THREAD_IDLE));
+        let _idle = defer(|| D::set_thread_reclamation_state(IN_THREAD_IDLE));
         loop {
-            state.set(IN_THREAD_RUNNING);
+            D::set_thread_reclamation_state(IN_THREAD_RUNNING);
             self.reclaim::<D>();
-            if state.get() != IN_THREAD_PENDING {
+            if D::get_thread_reclamation_state() != IN_THREAD_PENDING {
                 break;
             }
         }
@@ -211,15 +208,16 @@ impl<const MONOTONIC_STATIC_WRITES: bool> DelegatedReclamation
     ///     time::Duration,
     /// };
     ///
-    /// use hazarc::domain::{DelegatedReclamation, DomainExt, ThresholdReclamation};
-    ///
-    /// hazarc::domain!(MyDomain(reclamation = ThresholdReclamation));
+    /// use hazarc::{
+    ///     domain::{DelegatedReclamation, DomainExt},
+    ///     DefaultDomain,
+    /// };
     ///
     /// let (sender, receiver) = mpsc::sync_channel(1);
-    /// MyDomain::reclamation()
+    /// DefaultDomain::reclamation()
     ///     .set_executor(move || sender.try_send(()) != Err(TrySendError::Disconnected(())));
     /// thread::spawn(move || loop {
-    ///     let result = MyDomain::reclamation().executor_reclaim::<MyDomain>();
+    ///     let result = DefaultDomain::reclamation().executor_reclaim::<DefaultDomain>();
     ///     let _ = if result.remaining > 0 {
     ///         receiver.recv_timeout(Duration::from_secs(2)).ok()
     ///     } else {
@@ -292,7 +290,7 @@ impl<const MONOTONIC_STATIC_WRITES: bool> DeferredReclamation
     const MONOTONIC_STATIC_WRITES: bool = MONOTONIC_STATIC_WRITES;
     // TODO
     /// The state of the in-thread reclamation of the node's owner, see `IN_THREAD_IDLE`.
-    type NodeState = Cell<u8>;
+    type NodeState = u8;
 
     const NEW: Self = Self {
         retire_count: AtomicUsize::new(0),

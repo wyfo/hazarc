@@ -27,7 +27,6 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        # TODO: `domain-gc` disabled, to be removed, see `IDEAS.md`
         features: [""]
     steps:
       - uses: actions/checkout@v6
