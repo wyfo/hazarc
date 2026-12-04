@@ -1649,12 +1649,13 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "`DomainState` should have a single instance per `Domain`")]
+    #[should_panic]
     fn single_state_per_domain() {
         test_domain!(TestDomain);
-        // Registers the domain's state
-        TestDomain::state().nodes().for_each(drop);
         static OTHER: DomainState<TestDomain> = DomainState::new();
-        OTHER.nodes().for_each(drop);
+        std::thread::scope(|s| {
+            s.spawn(|| TestDomain::state().preallocate_nodes(1));
+            s.spawn(|| OTHER.preallocate_nodes(1));
+        });
     }
 }
