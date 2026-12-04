@@ -105,7 +105,7 @@ use crate::{
     },
     msrv::{fmt, hint, ptr},
     reclamation::{RetiredList, RetiredRing, RetiredRingHeader, Swapped, ACQUIRED, NON_EMPTY},
-    utils::{abort_before_overflow, defer, TaggedPtr, NULL},
+    utils::{abort_before_overflow, defer, LoadAcquire, TaggedPtr, NULL},
 };
 
 const IN_USE: usize = 1;
@@ -881,7 +881,7 @@ impl<D: Domain> DomainState<D> {
     pub(crate) fn has_ongoing_reclamations(&self) -> bool {
         // TODO
         // Acquire, so a concurrent upgrade done by a completed reclamation is not missed
-        self.ongoing_reclamations.load(Acquire) != 0
+        self.ongoing_reclamations.load_acquire() != 0
     }
 
     // TODO

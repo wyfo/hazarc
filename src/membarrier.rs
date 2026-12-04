@@ -33,8 +33,7 @@
 /// compiled with `--cfg hazarc_assume_membarrier`, in which case reclamations panic if
 /// `membarrier` is not available.
 ///
-/// On ARM, process-wide memory barriers are only used on AArch64 with `rcpc` target feature
-/// (enabled by default on macOS/iOS).
+/// On ARM, process-wide memory barriers are only used on AArch64.
 ///
 /// On other platforms, `AtomicArc` operations are sequentially consistent, like with
 /// [`Sequential`](crate::domain::Sequential).
@@ -44,9 +43,11 @@ pub struct Membarrier;
 // Platforms providing a process-wide memory barrier, possibly not supported at runtime, e.g.
 // missing `membarrier` system call on old FreeBSD kernels, in which case barriers fall back to
 // `fence(SeqCst)`.
-// On ARM, only with RCpc (`ldapr`), as the acquire load of the critical path is otherwise already
-// ordered after its release store (`ldar` on AArch64, `dmb` on 32-bit ARM), making process-wide
-// memory barriers useless.
+// TODO
+// On ARM, only on AArch64: the acquire loads of the critical path, after a release store, are an
+// `ldapr` with `rcpc`, and `ldr; dmb ishld` otherwise (see `utils::LoadAcquire`), which may pass
+// the store; on 32-bit ARM, they are `ldr; dmb ish`, already ordered after the store, making
+// process-wide memory barriers useless.
 #[cfg(all(
     any(
         target_os = "linux",
@@ -56,7 +57,6 @@ pub struct Membarrier;
         target_vendor = "apple"
     ),
     not(target_arch = "arm"),
-    any(not(target_arch = "aarch64"), target_feature = "rcpc"),
 ))]
 // SAFETY: a process-wide memory barrier synchronizes with compiler fences; with miri/loom, both
 // barriers are `fence(SeqCst)`
@@ -144,7 +144,6 @@ unsafe impl crate::domain::AsymmetricBarriers for Membarrier {
         target_vendor = "apple"
     ),
     not(target_arch = "arm"),
-    any(not(target_arch = "aarch64"), target_feature = "rcpc"),
 )))]
 impl crate::domain::private::Synchronization for Membarrier {
     const ASYMMETRIC_BARRIERS: bool = false;
@@ -168,14 +167,12 @@ impl crate::domain::private::Synchronization for Membarrier {
         target_vendor = "apple"
     ),
     not(target_arch = "arm"),
-    any(not(target_arch = "aarch64"), target_feature = "rcpc"),
 )))]
 impl crate::domain::Synchronization for Membarrier {}
 
 #[cfg(all(
     any(target_os = "linux", target_os = "android", target_os = "freebsd"),
     not(target_arch = "arm"),
-    any(not(target_arch = "aarch64"), target_feature = "rcpc"),
     not(any(miri, loom)),
 ))]
 mod unix {
@@ -388,7 +385,6 @@ mod unix {
 #[cfg(all(
     target_vendor = "apple",
     not(target_arch = "arm"),
-    any(not(target_arch = "aarch64"), target_feature = "rcpc"),
     not(any(miri, loom)),
 ))]
 mod apple {

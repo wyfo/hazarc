@@ -23,7 +23,7 @@ use crate::{
     },
     msrv::{hint, ptr},
     reclamation::{scan_domain, Retired},
-    utils::{TaggedPtr, NULL},
+    utils::{LoadAcquire, TaggedPtr, NULL},
 };
 
 // Slot tags, see `TaggedPtr`.
@@ -151,7 +151,7 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
             D::light_barrier();
             // Acquire is enough, as the light barrier ensures the store-load ordering, both with
             // reclamation (paired with the heavy barrier) and with the caller's SeqCst operations.
-            self.ptr.load(Acquire)
+            self.ptr.load_acquire()
         } else {
             slot.store(ptr, SeqCst);
             self.ptr.load(SeqCst)
@@ -226,7 +226,7 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
                 let release = D::LOADING_GENERATION || D::DEFERRED;
                 write_loading(if release { Release } else { Relaxed });
                 D::light_barrier();
-                self.ptr.load(Acquire)
+                self.ptr.load_acquire()
             } else {
                 write_loading(SeqCst);
                 self.ptr.load(SeqCst)

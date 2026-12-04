@@ -22,7 +22,7 @@ use crate::{
         Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
     },
     msrv::{mem::DropGuard, ptr},
-    utils::{AddrSet, AtomicThinVec, TaggedPtr, ThinVec, NULL},
+    utils::{AddrSet, AtomicThinVec, LoadAcquire, TaggedPtr, ThinVec, NULL},
 };
 
 // TODO
@@ -237,8 +237,9 @@ impl<D: Domain> Retired<D> {
         match ring.map(|ring| (ring.tail.load(Relaxed), ring)) {
             // TODO
             // Acquire, so the reads of the handled entries happen before their overwrite; a stale
-            // head only underestimates the free entries
-            Some((tail, ring)) if tail.wrapping_sub(ring.head.load(Acquire)) < ring.capacity => {
+            // head only underestimates the free entries. `load_acquire`, as the retire often
+            // follows the swap of an `AtomicArc` (Release), see `LoadAcquire`.
+            Some((tail, ring)) if tail.wrapping_sub(ring.head.load_acquire()) < ring.capacity => {
                 // SAFETY: the entry is free
                 unsafe { ring.entry(tail).write(self) };
                 if D::ASYMMETRIC_BARRIERS {

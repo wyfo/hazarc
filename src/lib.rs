@@ -101,7 +101,7 @@
 // TODO
 //! - `std`: implements [`DomainNodeStorage`](domain::DomainNodeStorage) for std thread-locals.
 //! - `membarrier`: enables `domain::Membarrier` synchronization, using process-wide memory barriers
-//!   (Linux, Android, FreeBSD, Windows and Apple platforms only; on ARM, only AArch64 with `rcpc`).
+//!   (Linux, Android, FreeBSD, Windows and Apple platforms only; on ARM, only AArch64).
 //! - `pthread-domain`: enables the `pthread` module, a thread-local node storage for `no_std`
 //!   environments using POSIX pthread thread-local storage (Unix only).
 //! - `serde`: enables `serde` support.
