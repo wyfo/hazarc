@@ -53,7 +53,7 @@
 //! use alloc::sync::Arc;
 //!
 //! use hazarc::{
-//!     domain::{Domain, DomainState, Immediate, Sequential},
+//!     domain::{Domain, DomainExt, DomainState, Immediate, Sequential},
 //!     pthread::{PthreadKey, PthreadKeyCreated},
 //!     AtomicArc,
 //! };
@@ -65,8 +65,7 @@
 //!     type Reclamation = Immediate;
 //!     type NodeStorage = PthreadKeyCreated<Self>;
 //!     fn state() -> &'static DomainState<Self> {
-//!         // SAFETY: the domain's only state
-//!         static STATE: DomainState<NoStdDomain> = unsafe { DomainState::new() };
+//!         static STATE: DomainState<NoStdDomain> = DomainState::new();
 //!         &STATE
 //!     }
 //!     fn thread_node_storage() -> Self::NodeStorage {
@@ -76,7 +75,7 @@
 //! }
 //! fn register_domain_cleanup() {
 //!     extern "C" fn deallocate_domain() {
-//!         unsafe { NoStdDomain::state().deallocate() };
+//!         unsafe { NoStdDomain::deallocate() };
 //!     }
 //!     unsafe { libc::atexit(deallocate_domain) };
 //! }
@@ -160,7 +159,7 @@
 //! Retired Arcs are reclaimed according to the [`DeferredReclamation`]: above a threshold of
 //! retired Arcs, in the retiring thread or by a background task, with [`ThresholdReclamation`] (the reclamation of
 //! the default domain), or as implemented by a custom one, e.g. only explicitly with
-//! [`DomainState::reclaim`]. The ones still borrowed stay retired until a further
+//! [`DomainExt::reclaim`]. The ones still borrowed stay retired until a further
 //! reclamation, so a long-lived borrow delays their drop, and they accumulate if there is no
 //! reclamation.
 //!
@@ -175,7 +174,7 @@
 //! [`swap`]: atomic::AtomicArcPtr::swap
 //! [`Swapped`]: atomic::Swapped
 //! [`DomainExt::Swapped`]: domain::DomainExt::Swapped
-//! [`DomainState::reclaim`]: domain::DomainState::reclaim
+//! [`DomainExt::reclaim`]: domain::DomainExt::reclaim
 //!
 //! # Wait-freedom
 //!

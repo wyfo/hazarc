@@ -40,8 +40,7 @@ macro_rules! domain {
             type Reclamation = $reclamation;
             type NodeStorage = &'static LocalKey<ManuallyDrop<Cell<Option<DomainNode<Self>>>>>;
             fn state() -> &'static DomainState<Self> {
-                // SAFETY: the domain's only state
-                static STATE: DomainState<$name> = unsafe { DomainState::new() };
+                static STATE: DomainState<$name> = DomainState::new();
                 &STATE
             }
             #[inline(always)]
@@ -84,8 +83,7 @@ macro_rules! pthread_domain {
             type Reclamation = $reclamation;
             type NodeStorage = PthreadKeyCreated<Self>;
             fn state() -> &'static DomainState<Self> {
-                // SAFETY: the domain's only state
-                static STATE: DomainState<$name> = unsafe { DomainState::new() };
+                static STATE: DomainState<$name> = DomainState::new();
                 &STATE
             }
             #[inline(always)]

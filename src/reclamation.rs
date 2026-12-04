@@ -341,9 +341,9 @@ impl<D: Domain> Retired<D> {
 }
 
 // TODO
-/// The result of a reclamation of the retired Arcs, see [`DomainState::reclaim`].
+/// The result of a reclamation of the retired Arcs, see [`DomainExt::reclaim`].
 ///
-/// [`DomainState::reclaim`]: crate::domain::DomainState::reclaim
+/// [`DomainExt::reclaim`]: crate::domain::DomainExt::reclaim
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ReclamationResult {
     // TODO

@@ -44,8 +44,7 @@
 //!     type Reclamation = Immediate;
 //!     type NodeStorage = &'static LocalKey<ManuallyDrop<Cell<Option<DomainNode<Self>>>>>;
 //!     fn state() -> &'static DomainState<Self> {
-//!         // SAFETY: the domain's only state
-//!         static STATE: DomainState<MyDomain> = unsafe { DomainState::new() };
+//!         static STATE: DomainState<MyDomain> = DomainState::new();
 //!         &STATE
 //!     }
 //!     fn thread_node_storage() -> Self::NodeStorage {
@@ -80,9 +79,10 @@
 
 use alloc::alloc::{alloc_zeroed, dealloc, handle_alloc_error};
 #[cfg(loom)]
-use core::ptr::{self, addr_of_mut};
+use core::ptr::addr_of_mut;
 use core::{
     alloc::Layout,
+    any::TypeId,
     borrow::Borrow,
     cell::{Cell, UnsafeCell},
     iter,
@@ -103,7 +103,7 @@ use crate::{
         AtomicBool, AtomicPtr, AtomicUsize,
         Ordering::{Acquire, Relaxed, Release, SeqCst},
     },
-    msrv::{fmt, hint},
+    msrv::{fmt, hint, ptr},
     reclamation::{RetiredList, RetiredRing, RetiredRingHeader, Swapped, ACQUIRED, NON_EMPTY},
     utils::{abort_before_overflow, defer, TaggedPtr, NULL},
 };
@@ -151,7 +151,8 @@ pub trait Domain: Sized + Send + Sync + 'static {
     /// Returns the domain's state.
     // TODO
     ///
-    /// It is always the same, as its constructor [`DomainState::new`] is unsafe.
+    /// It is always the same: the first use of a second state of the domain panics, see
+    /// [`DomainState`].
     fn state() -> &'static DomainState<Self>;
     // TODO
     /// Returns the storage of the domain's thread-local node, see [`DomainNodeStorage`].
@@ -180,8 +181,8 @@ pub trait DomainExt: Domain {
         DomainNode(Self::state().acquire_node())
     }
     // TODO
-    /// Ensures that at least `node_count` nodes are allocated in the domain's state, see
-    /// [`DomainState::preallocate_nodes`].
+    /// Ensures that at least `node_count` nodes are allocated in the domain's state, acquired or
+    /// not.
     fn preallocate_nodes(node_count: usize) {
         Self::state().preallocate_nodes(node_count);
     }
@@ -262,7 +263,7 @@ pub trait DomainExt: Domain {
     ) -> Self::Swapped<A>;
     /// Attempts to reclaim the retired Arcs of the domain.
     ///
-    /// See [`DomainState::reclaim`].
+    /// Returns the [`ReclamationResult`], e.g. the number of reclaimed Arcs.
     fn reclaim() -> ReclamationResult
     where
         Self::Reclamation: DeferredReclamation,
@@ -271,7 +272,8 @@ pub trait DomainExt: Domain {
     }
     /// Returns whether the domain has some retired Arcs to be reclaimed.
     ///
-    /// See [`DomainState::has_retired`].
+    /// The reclamation is asked first, see [`DeferredReclamation::has_retired`]; otherwise, the
+    /// retired Arcs of the domain are looked up.
     fn has_retired() -> bool
     where
         Self::Reclamation: DeferredReclamation,
@@ -279,14 +281,26 @@ pub trait DomainExt: Domain {
         Self::state().has_retired()
     }
     // TODO
-    /// Returns the reclamation instance of the domain.
-    ///
-    /// See [`DomainState::reclamation`].
+    /// Returns the reclamation instance of the domain, e.g. to configure a
+    /// `ThresholdReclamation`.
     fn reclamation() -> &'static Self::Reclamation
     where
         Self::Reclamation: DeferredReclamation,
     {
         Self::state().reclamation()
+    }
+    // TODO
+    /// Deallocates the domain's state: its nodes, and with a deferred reclamation, its retired
+    /// Arcs, which are reclaimed first. The state stays usable.
+    ///
+    /// See also [`deallocate_domains`].
+    ///
+    /// # Safety
+    ///
+    /// All the domain's nodes must have been released, and no reclamation must be ongoing.
+    unsafe fn deallocate() {
+        // SAFETY: same contract
+        unsafe { Self::state().deallocate() };
     }
 }
 
@@ -500,16 +514,16 @@ pub trait DeferredReclamation: Sized + Send + Sync + 'static {
     type NodeState: Default + Copy + Send;
     // TODO
     /// Called after the retire of an Arc, e.g. to trigger a reclamation above a threshold, see
-    /// [`DomainState::reclaim`].
+    /// [`DomainExt::reclaim`].
     fn on_retire<D: Domain<Reclamation = Self>>(&self);
     // TODO
     /// Called after a reclamation of the domain, with its result, which it may modify, e.g. to
     /// report in [`remaining`](ReclamationResult::remaining) the Arcs still retired in the whole
-    /// domain, see [`DomainState::reclaim`].
+    /// domain, see [`DomainExt::reclaim`].
     fn on_reclaim<D: Domain<Reclamation = Self>>(&self, _result: &mut ReclamationResult) {}
     // TODO
     /// Returns whether the domain has some retired Arcs, if the reclamation knows it, e.g. by
-    /// counting them, see [`DomainState::has_retired`]; `None` by default, the retired Arcs of the
+    /// counting them, see [`DomainExt::has_retired`]; `None` by default, the retired Arcs of the
     /// domain being then looked up.
     fn has_retired<D: Domain<Reclamation = Self>>(&self) -> Option<bool> {
         None
@@ -733,7 +747,7 @@ impl<D: Domain> DomainNode<D> {
 impl<D: Domain> Drop for DomainNode<D> {
     fn drop(&mut self) {
         // SAFETY: the node has been acquired from the domain's state, and not released
-        unsafe { D::state().release_node(self.0) };
+        unsafe { self.0.release() };
     }
 }
 
@@ -744,10 +758,68 @@ impl<D: Domain> fmt::Debug for DomainNode<D> {
 }
 
 // TODO
+/// The registered domain states, appended at the end like the nodes, see
+/// [`DomainState::register`].
+#[cfg(not(loom))]
+static DOMAIN_STATES: AtomicPtr<DomainStateLink> = AtomicPtr::new(NULL.cast());
+#[cfg(loom)]
+loom::lazy_static! {
+    static ref DOMAIN_STATES: AtomicPtr<DomainStateLink> = AtomicPtr::new(NULL.cast());
+}
+
+// TODO
+/// Initial `next` of a [`DomainStateLink`], until its state is registered; as a next state can
+/// only be appended to a registered state, a non-null `next` is never flagged.
+const UNREGISTERED: *mut DomainStateLink = ptr::without_provenance_mut(0b1);
+
+// TODO
+/// The link of a [`DomainState`] in [`DOMAIN_STATES`].
+struct DomainStateLink {
+    // TODO
+    /// The next registered state, [`UNREGISTERED`] until this one is registered.
+    next: AtomicPtr<DomainStateLink>,
+    vtable: &'static DomainStateVTable,
+}
+
+// TODO
+/// The type-erased operations of a [`DomainState`].
+struct DomainStateVTable {
+    type_id: fn() -> TypeId,
+    deallocate: unsafe fn(*const DomainStateLink),
+}
+
+// TODO
+/// Deallocates all the registered domain states, see [`DomainExt::deallocate`].
+///
+/// # Safety
+///
+/// Same as [`DomainExt::deallocate`], for every domain.
+pub unsafe fn deallocate_domains() {
+    // TODO
+    // Acquire, as a state may be built at runtime, e.g. leaked from a `Box`, see
+    // `DomainState::register`.
+    let mut link = DOMAIN_STATES.load(Acquire);
+    while link.addr() > UNREGISTERED.addr() {
+        // SAFETY: a registered state is static
+        let next = unsafe { (*link).next.load(Acquire) };
+        // SAFETY: the vtable matches the state; same contract
+        unsafe { ((*link).vtable.deallocate)(link) };
+        link = next;
+    }
+}
+
+// TODO
 /// The domain's state: the list of its nodes, its retired Arcs and its reclamation.
 ///
+/// A domain must have a single state: it is registered at its first use, which panics if
+/// another state of the same domain is already registered.
+///
 /// See [`module`](self) documentation.
+#[repr(C)]
 pub struct DomainState<D: Domain> {
+    // TODO
+    /// First field, so the link's address is the state's one, see [`DomainStateVTable`].
+    link: DomainStateLink,
     head: AtomicPtr<DomainNodeInner<D>>,
     // TODO
     /// Number of ongoing synchronized reclamations, which may upgrade borrows; only used with
@@ -767,15 +839,25 @@ pub struct DomainState<D: Domain> {
 }
 
 impl<D: Domain> DomainState<D> {
+    const VTABLE: DomainStateVTable = DomainStateVTable {
+        type_id: TypeId::of::<D>,
+        // SAFETY: the link is the first field of the state (`repr(C)`); same contract as
+        // `DomainState::deallocate`
+        deallocate: |link| unsafe { (*link.cast::<Self>()).deallocate() },
+    };
+
     /// Constructs a new, empty `DomainState`.
     // TODO
     ///
-    /// # Safety
-    ///
-    /// It must be the only state of the domain, returned by [`Domain::state`].
+    /// It must be the only state of the domain, returned by [`Domain::state`]: the first use of a
+    /// second state panics.
     #[cfg_attr(loom, const_fn::const_fn(cfg(false)))]
-    pub const unsafe fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
+            link: DomainStateLink {
+                next: AtomicPtr::new(UNREGISTERED),
+                vtable: &Self::VTABLE,
+            },
             head: AtomicPtr::new(NULL.cast()),
             ongoing_reclamations: AtomicUsize::new(0),
             retired: RetiredList::new(),
@@ -815,7 +897,53 @@ impl<D: Domain> DomainState<D> {
     }
 
     fn head(&self) -> Option<DomainNodeRef<D>> {
+        // TODO
+        // Relaxed, as there is nothing to synchronize with the registration
+        if self.link.next.load(Relaxed) == UNREGISTERED {
+            self.register();
+        }
         unsafe { DomainNodeRef::new(self.head.load(SeqCst)) }
+    }
+
+    // TODO
+    /// Appends the state at the end of [`DOMAIN_STATES`] if not already there (compared by
+    /// address, as another thread may have appended it), then clears its `UNREGISTERED` flag.
+    ///
+    /// Of two states of the same domain, the later appended one always meets the other first, so
+    /// it panics before being appended.
+    #[cold]
+    fn register(&self) {
+        let this = ptr::from_ref(&self.link).cast_mut();
+        let mut next_ptr: &AtomicPtr<DomainStateLink> = &DOMAIN_STATES;
+        let mut next = next_ptr.load(Acquire);
+        loop {
+            if next.addr() > UNREGISTERED.addr() {
+                if next == this {
+                    break;
+                }
+                // SAFETY: a registered state is static
+                let link = unsafe { &*next };
+                assert_ne!(
+                    (link.vtable.type_id)(),
+                    TypeId::of::<D>(),
+                    "`DomainState` should have a single instance per `Domain`"
+                );
+                next_ptr = &link.next;
+                next = next_ptr.load(Acquire);
+                continue;
+            }
+            // TODO
+            // A state may be built at runtime, e.g. leaked from a `Box`, by a thread unrelated to
+            // the ones traversing the list: the append is Release, and the traversal loads are
+            // Acquire, so the fields of the appended state (its vtable, its next) are observed.
+            match next_ptr.compare_exchange(next, this, Release, Acquire) {
+                Ok(_) => break,
+                Err(n) => next = n,
+            }
+        }
+        // TODO
+        // A failure means that a next state has been appended, so this one is registered.
+        let _ = (self.link.next).compare_exchange(UNREGISTERED, NULL.cast(), Relaxed, Relaxed);
     }
 
     pub(crate) fn nodes(&self) -> Nodes<D> {
@@ -863,14 +991,14 @@ impl<D: Domain> DomainState<D> {
 
     // TODO
     /// Ensures that at least `node_count` nodes are allocated in the list, acquired or not.
-    pub fn preallocate_nodes(&'static self, node_count: usize) {
+    pub(crate) fn preallocate_nodes(&'static self, node_count: usize) {
         for _ in self.nodes_or_allocate().take(node_count) {}
     }
 
     /// Acquires a node from the list.
     ///
     /// If no node has been reserved or released, a new node is allocated.
-    pub fn acquire_node(&self) -> DomainNodeRef<D> {
+    pub(crate) fn acquire_node(&self) -> DomainNodeRef<D> {
         for node in self.nodes_or_allocate() {
             if node.try_acquire() {
                 let state = node_field!(node.reclamation_state).get();
@@ -882,22 +1010,12 @@ impl<D: Domain> DomainState<D> {
         unreachable!()
     }
 
-    /// Releases the node, keeping it in the list for another thread to acquire it.
-    ///
-    /// # Safety
-    ///
-    /// The node must have been acquired from the list and not have been released yet.
-    pub unsafe fn release_node(&self, node: DomainNodeRef<D>) {
-        // SAFETY: same contract
-        unsafe { node.release() };
-    }
-
     /// Deallocates the list.
     ///
     /// # Safety
     ///
     /// All list's nodes must have been released, and no reclamation must be ongoing.
-    pub unsafe fn deallocate(&self) {
+    pub(crate) unsafe fn deallocate(&self) {
         // TODO
         // All the nodes being released, the retired Arcs are no longer borrowed. A retire by their
         // drops acquires a node for the current thread, released before the deallocation.
@@ -917,7 +1035,7 @@ impl<D: Domain> DomainState<D> {
     /// Attempts to reclaim the retired Arcs of the domain.
     ///
     /// Returns the [`ReclamationResult`], e.g. the number of reclaimed Arcs.
-    pub fn reclaim(&self) -> ReclamationResult
+    pub(crate) fn reclaim(&self) -> ReclamationResult
     where
         D::Reclamation: DeferredReclamation,
     {
@@ -934,7 +1052,7 @@ impl<D: Domain> DomainState<D> {
     ///
     /// The reclamation is asked first, see [`DeferredReclamation::has_retired`]; otherwise, the
     /// retired Arcs of the domain are looked up.
-    pub fn has_retired(&self) -> bool
+    pub(crate) fn has_retired(&self) -> bool
     where
         D::Reclamation: DeferredReclamation,
     {
@@ -944,11 +1062,17 @@ impl<D: Domain> DomainState<D> {
 
     // TODO
     /// Returns the reclamation instance, e.g. to configure a `ThresholdReclamation`.
-    pub fn reclamation(&self) -> &D::Reclamation
+    pub(crate) fn reclamation(&self) -> &D::Reclamation
     where
         D::Reclamation: DeferredReclamation,
     {
         &self.reclamation
+    }
+}
+
+impl<D: Domain> Default for DomainState<D> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1398,12 +1522,10 @@ impl Domain for DefaultDomain {
     #[inline(always)]
     fn state() -> &'static DomainState<Self> {
         #[cfg(not(loom))]
-        // SAFETY: the domain's only state
-        static STATE: DomainState<DefaultDomain> = unsafe { DomainState::new() };
+        static STATE: DomainState<DefaultDomain> = DomainState::new();
         #[cfg(loom)]
         loom::lazy_static! {
-            // SAFETY: the domain's only state
-            static ref STATE: DomainState<DefaultDomain> = unsafe { DomainState::new() };
+            static ref STATE: DomainState<DefaultDomain> = DomainState::new();
         }
         &STATE
     }
@@ -1462,8 +1584,7 @@ macro_rules! test_domain {
                 type NodeStorage =
                     &'static std::thread::LocalKey<ManuallyDrop<Cell<Option<DomainNode<Self>>>>>;
                 fn state() -> &'static DomainState<Self> {
-                    // SAFETY: the domain's only state
-                    static STATE: DomainState<$name> = unsafe { DomainState::new() };
+                    static STATE: DomainState<$name> = DomainState::new();
                     &STATE
                 }
                 fn thread_node_storage() -> Self::NodeStorage {
@@ -1489,20 +1610,20 @@ pub(crate) use test_domain;
 
 #[cfg(all(test, feature = "std", not(loom)))]
 mod tests {
-    use crate::domain::Domain;
+    use crate::domain::{Domain, DomainState};
 
     #[test]
     fn node_reuse() {
         test_domain!(TestDomain);
         let list = TestDomain::state();
         let node1 = list.acquire_node();
-        unsafe { list.release_node(node1) };
+        unsafe { node1.release() };
         let node2 = list.acquire_node();
         let node3 = list.acquire_node();
         assert_eq!(node2.into_non_null(), node1.into_non_null());
         assert_ne!(node3.into_non_null(), node1.into_non_null());
-        unsafe { list.release_node(node2) };
-        unsafe { list.release_node(node3) };
+        unsafe { node2.release() };
+        unsafe { node3.release() };
     }
 
     #[test]
@@ -1513,7 +1634,7 @@ mod tests {
         // The acquired node is counted in the preallocated ones
         list.preallocate_nodes(4);
         assert_eq!(list.nodes().count(), 4);
-        unsafe { list.release_node(node) };
+        unsafe { node.release() };
     }
 
     #[test]
@@ -1521,9 +1642,19 @@ mod tests {
         test_domain!(TestDomain);
         let list = TestDomain::state();
         let node = list.acquire_node();
-        unsafe { list.release_node(node) };
+        unsafe { node.release() };
         assert_eq!(list.nodes().count(), 1);
         unsafe { list.deallocate() };
         assert_eq!(list.nodes().count(), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "`DomainState` should have a single instance per `Domain`")]
+    fn single_state_per_domain() {
+        test_domain!(TestDomain);
+        // Registers the domain's state
+        TestDomain::state().nodes().for_each(drop);
+        static OTHER: DomainState<TestDomain> = DomainState::new();
+        OTHER.nodes().for_each(drop);
     }
 }

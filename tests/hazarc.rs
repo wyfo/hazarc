@@ -31,12 +31,10 @@ macro_rules! test_domain {
             type Reclamation = $reclamation;
             fn state() -> &'static DomainState<Self> {
                 #[cfg(not(loom))]
-                // SAFETY: the domain's only state
-                static STATE: DomainState<TestDomain> = unsafe { DomainState::new() };
+                static STATE: DomainState<TestDomain> = DomainState::new();
                 #[cfg(loom)]
                 ::loom::lazy_static! {
-                    // SAFETY: the domain's only state
-                    static ref STATE: DomainState<TestDomain> = unsafe { DomainState::new() };
+                    static ref STATE: DomainState<TestDomain> = DomainState::new();
                 }
                 &STATE
             }
@@ -627,7 +625,7 @@ fn reuse_slot_dropped_in_another_thread<D: ModelDomain>(
     model::<D>(|| {
         // TODO
         // Allocated before the threads, which still acquire and release them
-        D::state().preallocate_nodes(3);
+        D::preallocate_nodes(3);
         let atomic_arc = AtomicArc::<WriteOnDrop, D>::new(Arc::new(WriteOnDrop::new()));
         let borrow = atomic_arc.load();
         // Wrap the round-robin around, so the next load reuses the slot of `borrow`
@@ -709,7 +707,7 @@ fn drop_atomic_arc_concurrent_borrow_drop<D: ModelDomain>(
     model::<D>(|| {
         // TODO
         // Allocated before the threads, which still acquire and release them
-        D::state().preallocate_nodes(3);
+        D::preallocate_nodes(3);
         let atomic_arc = AtomicArc::<WriteOnDrop, D>::new(Arc::new(WriteOnDrop::new()));
         let borrow = atomic_arc.load();
         D::release_thread_node();
@@ -920,8 +918,7 @@ fn panic_during_write_scan() {
         type Reclamation = hazarc::domain::Immediate;
         fn state() -> &'static DomainState<Self> {
             static CALLS: AtomicUsize = AtomicUsize::new(0);
-            // SAFETY: the domain's only state
-            static LIST: DomainState<PanickingDomain> = unsafe { DomainState::new() };
+            static LIST: DomainState<PanickingDomain> = DomainState::new();
             if CALLS.fetch_add(1, Relaxed) == 1 {
                 panic!("domain state access");
             }

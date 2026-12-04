@@ -139,7 +139,7 @@ pub fn model<D: ModelDomain>(f: impl Fn() + Sync + Send + 'static) {
             // Loom resets its lazy statics, hence the domain state, at each iteration: its nodes
             // are deallocated, so the memory doesn't grow with the iterations.
             // SAFETY: the nodes of the model's threads are released, and nothing is reclaiming
-            unsafe { D::state().deallocate() };
+            unsafe { hazarc::domain::deallocate_domains() };
             delayed_dealloc::flush();
         });
     }
