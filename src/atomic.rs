@@ -87,21 +87,47 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
         ptr::from_ref(&self.ptr).addr()
     }
 
+    // TODO
+    /// Ordering of the initial load of the pointer: SeqCst for a nullable Arc, as a null pointer is
+    /// returned without revalidation.
+    const LOAD_ORDERING: Ordering = if A::NULLABLE { SeqCst } else { Relaxed };
+
     /// Loads a borrowed Arc.
     #[inline]
     pub fn load(&self) -> ArcPtrBorrow<A, D> {
-        let ptr = self.ptr.load(if A::NULLABLE { SeqCst } else { Relaxed });
-        self.load_impl::<false>(ptr)
+        let ptr = self.ptr.load(Self::LOAD_ORDERING);
+        self.load_impl::<false>(ptr, None)
+    }
+
+    // TODO
+    /// Loads a borrowed Arc with a node acquired for the call, and released after it, instead of
+    /// the thread-local node, so it can be called while another load of the current thread is
+    /// interrupted, e.g. in a signal handler.
+    ///
+    /// Acquiring a node may allocate one if none is available, see
+    /// [`DomainExt::preallocate_nodes`].
+    ///
+    /// [`DomainExt::preallocate_nodes`]: crate::domain::DomainExt::preallocate_nodes
+    pub fn load_reentrant(&self) -> ArcPtrBorrow<A, D> {
+        // Released after the load, the guard keeping its slot
+        let node = D::acquire_node();
+        self.load_impl::<false>(self.ptr.load(Self::LOAD_ORDERING), Some(node.node_ref()))
     }
 
     #[inline(always)]
-    pub(crate) fn load_impl<const INTO_OWNED: bool>(&self, ptr: *mut ()) -> ArcPtrBorrow<A, D> {
+    pub(crate) fn load_impl<const INTO_OWNED: bool>(
+        &self,
+        ptr: *mut (),
+        node: Option<DomainNodeRef<D>>,
+    ) -> ArcPtrBorrow<A, D> {
         if A::NULLABLE && ptr.is_null() {
             return ArcPtrBorrow::new(NULL, None);
         }
         debug_assert!(!ptr.is_null());
         debug_assert_eq!(ptr.tag(), 0, "`ArcPtr` pointers must be aligned to 4");
-        let Some(node) = D::thread_node() else {
+        // TODO
+        // The given node, or the thread-local one
+        let Some(node) = node.or_else(D::thread_node) else {
             return self.load_acquire_node::<INTO_OWNED>(ptr);
         };
         self.load_with_node::<INTO_OWNED>(ptr, node)
@@ -285,8 +311,13 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
         // The release must happen after the last slot access, as it could be
         // reacquired by another concurrent load, but before the upgraded pointer
         // release, which could reenter `load`.
+        // TODO
+        // A node acquired by `load_reentrant` is released at its end anyway.
         #[cfg(any(not(target_pointer_width = "64"), hazarc_test_generation_wrap))]
-        if D::LOADING_GENERATION && node.next_loading_generation().get() == 0 {
+        if D::LOADING_GENERATION
+            && node.next_loading_generation().get() == 0
+            && D::thread_node() == Some(node)
+        {
             D::release_thread_node();
         }
         if outdated_or_upgraded != ptr {
@@ -307,14 +338,14 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
     /// Loads an owned Arc.
     #[inline]
     pub fn load_owned(&self) -> A {
-        let ptr = self.ptr.load(if A::NULLABLE { SeqCst } else { Relaxed });
+        let ptr = self.ptr.load(Self::LOAD_ORDERING);
         // SAFETY: `INTO_OWNED` loads return a borrow without slot
-        unsafe { self.load_impl::<true>(ptr).into_owned_unchecked() }
+        unsafe { self.load_impl::<true>(ptr, None).into_owned_unchecked() }
     }
 
     #[cold]
     fn load_impl_cold(&self, ptr: *mut ()) -> ArcPtrBorrow<A, D> {
-        self.load_impl::<false>(ptr)
+        self.load_impl::<false>(ptr, None)
     }
 
     /// Returns a reference to the cached Arc if it is up-to-date, or loads the latest Arc.
@@ -332,7 +363,7 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
     #[inline(never)]
     fn reload_cache(&self, ptr: *mut ()) -> A {
         // SAFETY: `INTO_OWNED` loads return a borrow without slot
-        unsafe { self.load_impl::<true>(ptr).into_owned_unchecked() }
+        unsafe { self.load_impl::<true>(ptr, None).into_owned_unchecked() }
     }
 
     /// Returns a reference to the cached Arc, updating it when it is outdated.
@@ -505,7 +536,7 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
             Ok(prev_ptr) => Ok(prev_ptr),
             Err(prev_ptr) => {
                 drop(unsafe { A::from_ptr(new_ptr) });
-                Err(self.load_impl::<false>(prev_ptr))
+                Err(self.load_impl::<false>(prev_ptr, None))
             }
         }
     }

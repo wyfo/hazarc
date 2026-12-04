@@ -278,7 +278,9 @@ pub trait DomainExt: Domain {
     where
         Self::Reclamation: DeferredReclamation,
     {
-        Self::state().has_retired()
+        let state = Self::state();
+        DeferredReclamation::has_retired::<Self>(&state.reclamation)
+            .unwrap_or_else(|| !state.retired_list().is_empty())
     }
     // TODO
     /// Returns the reclamation instance of the domain, e.g. to configure a
@@ -287,7 +289,7 @@ pub trait DomainExt: Domain {
     where
         Self::Reclamation: DeferredReclamation,
     {
-        Self::state().reclamation()
+        &Self::state().reclamation
     }
     // TODO
     /// Deallocates the domain's state: its nodes, and with a deferred reclamation, its retired
@@ -726,6 +728,13 @@ unsafe impl<D: Domain> Send for DomainNode<D> {}
 
 impl<D: Domain> DomainNode<D> {
     // TODO
+    /// Returns the reference of the node, valid while the node is not released.
+    #[inline(always)]
+    pub(crate) fn node_ref(&self) -> DomainNodeRef<D> {
+        self.0
+    }
+
+    // TODO
     /// Converts into the pointer of the node, without releasing it.
     pub fn into_non_null(self) -> NonNull<()> {
         ManuallyDrop::new(self).0.into_non_null()
@@ -950,7 +959,7 @@ impl<D: Domain> DomainState<D> {
         Nodes { next: self.head() }
     }
 
-    pub(crate) fn nodes_or_allocate(&self) -> impl Iterator<Item = DomainNodeRef<D>> + '_ {
+    fn nodes_or_allocate(&self) -> impl Iterator<Item = DomainNodeRef<D>> + '_ {
         struct AllocatedNode<D: Domain>(Option<DomainNodeRef<D>>);
         impl<D: Domain> Drop for AllocatedNode<D> {
             fn drop(&mut self) {
@@ -991,14 +1000,14 @@ impl<D: Domain> DomainState<D> {
 
     // TODO
     /// Ensures that at least `node_count` nodes are allocated in the list, acquired or not.
-    pub(crate) fn preallocate_nodes(&'static self, node_count: usize) {
+    fn preallocate_nodes(&'static self, node_count: usize) {
         for _ in self.nodes_or_allocate().take(node_count) {}
     }
 
     /// Acquires a node from the list.
     ///
     /// If no node has been reserved or released, a new node is allocated.
-    pub(crate) fn acquire_node(&self) -> DomainNodeRef<D> {
+    fn acquire_node(&self) -> DomainNodeRef<D> {
         for node in self.nodes_or_allocate() {
             if node.try_acquire() {
                 let state = node_field!(node.reclamation_state).get();
@@ -1015,12 +1024,12 @@ impl<D: Domain> DomainState<D> {
     /// # Safety
     ///
     /// All list's nodes must have been released, and no reclamation must be ongoing.
-    pub(crate) unsafe fn deallocate(&self) {
+    unsafe fn deallocate(&self) {
         // TODO
         // All the nodes being released, the retired Arcs are no longer borrowed. A retire by their
         // drops acquires a node for the current thread, released before the deallocation.
         if D::DEFERRED {
-            while self.reclaim_impl().reclaimed > 0 {}
+            while self.reclaim().reclaimed > 0 {}
             D::release_thread_node();
         }
         let mut head = unsafe { DomainNodeRef::<D>::new(self.head.swap(NULL.cast(), SeqCst)) };
@@ -1035,38 +1044,10 @@ impl<D: Domain> DomainState<D> {
     /// Attempts to reclaim the retired Arcs of the domain.
     ///
     /// Returns the [`ReclamationResult`], e.g. the number of reclaimed Arcs.
-    pub(crate) fn reclaim(&self) -> ReclamationResult
-    where
-        D::Reclamation: DeferredReclamation,
-    {
-        self.reclaim_impl()
-    }
-
-    fn reclaim_impl(&self) -> ReclamationResult {
+    fn reclaim(&self) -> ReclamationResult {
         let mut result = self.retired.reclaim();
         private::Reclamation::on_reclaim::<D>(&self.reclamation, &mut result);
         result
-    }
-
-    /// Returns whether the domain has some retired Arcs to be reclaimed.
-    ///
-    /// The reclamation is asked first, see [`DeferredReclamation::has_retired`]; otherwise, the
-    /// retired Arcs of the domain are looked up.
-    pub(crate) fn has_retired(&self) -> bool
-    where
-        D::Reclamation: DeferredReclamation,
-    {
-        DeferredReclamation::has_retired::<D>(&self.reclamation)
-            .unwrap_or_else(|| !self.retired_list().is_empty())
-    }
-
-    // TODO
-    /// Returns the reclamation instance, e.g. to configure a `ThresholdReclamation`.
-    pub(crate) fn reclamation(&self) -> &D::Reclamation
-    where
-        D::Reclamation: DeferredReclamation,
-    {
-        &self.reclamation
     }
 }
 
@@ -1104,7 +1085,7 @@ impl<D: Domain> Iterator for Nodes<D> {
     }
 }
 
-pub(crate) struct DomainNodeInner<D: Domain> {
+struct DomainNodeInner<D: Domain> {
     next: AtomicPtr<DomainNodeInner<D>>,
     in_use: AtomicUsize,
     atomic_arc_slot: AtomicUsize,
@@ -1144,6 +1125,14 @@ impl<D: Domain> Clone for DomainNodeRef<D> {
 }
 
 impl<D: Domain> Copy for DomainNodeRef<D> {}
+
+impl<D: Domain> PartialEq for DomainNodeRef<D> {
+    fn eq(&self, other: &Self) -> bool {
+        self.node == other.node
+    }
+}
+
+impl<D: Domain> Eq for DomainNodeRef<D> {}
 
 impl<D: Domain> DomainNodeRef<D> {
     unsafe fn new(ptr: *const DomainNodeInner<D>) -> Option<Self> {
@@ -1381,9 +1370,7 @@ impl<D: Domain> DomainNodeRef<D> {
     /// # Safety
     ///
     /// The node must be owned by the current thread (acquired and not released).
-    pub(crate) unsafe fn reclamation_state(
-        self,
-    ) -> <D::Reclamation as DeferredReclamation>::NodeState
+    unsafe fn reclamation_state(self) -> <D::Reclamation as DeferredReclamation>::NodeState
     where
         D::Reclamation: DeferredReclamation,
     {
@@ -1401,10 +1388,8 @@ impl<D: Domain> DomainNodeRef<D> {
     /// # Safety
     ///
     /// The node must be owned by the current thread (acquired and not released).
-    pub(crate) unsafe fn set_reclamation_state(
-        self,
-        state: <D::Reclamation as DeferredReclamation>::NodeState,
-    ) where
+    unsafe fn set_reclamation_state(self, state: <D::Reclamation as DeferredReclamation>::NodeState)
+    where
         D::Reclamation: DeferredReclamation,
     {
         // SAFETY: same contract; the types are the same, see the blanket `private::Reclamation`
@@ -1417,11 +1402,8 @@ impl<D: Domain> DomainNodeRef<D> {
     // TODO
     /// Returns whether the node's ring has retired Arcs to reclaim; only without owner nor
     /// reclamation, e.g. at the list's deallocation, see [`RetiredRingHeader::is_empty`].
-    pub(crate) fn has_retired(self) -> bool {
-        let ring = self
-            .retired_ring()
-            .load(Relaxed)
-            .without_flag(ACQUIRED | NON_EMPTY);
+    fn has_retired(self) -> bool {
+        let ring = (self.retired_ring().load(Relaxed)).without_flag(ACQUIRED | NON_EMPTY);
         // SAFETY: the ring is not freed without owner nor reclamation
         unsafe { ring.as_ref() }.map_or(false, |ring| !ring.is_empty())
     }
