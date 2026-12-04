@@ -5,14 +5,16 @@ use alloc::boxed::Box;
 use alloc::sync::Arc as StdArc;
 use core::{fmt, marker::PhantomData, mem::ManuallyDrop, ops::Deref, ptr::NonNull};
 
+#[cfg(any(not(target_pointer_width = "64"), hazarc_test_generation_wrap))]
+use crate::domain::DomainNodeStorage;
 #[allow(unused_imports)]
 use crate::msrv::{prelude::*, OptionExt, StrictProvenance};
 pub use crate::reclamation::Swapped;
 use crate::{
     arc::{ArcPtr, ArcPtrExt, ArcRef, DropVTable, NonNullArcPtr},
     domain::{
-        DeferredReclamation, Domain, DomainExt, DomainNode, DomainNodeRef, Immediate,
-        PrivateDomainExt, Reclaimable, SlotRef,
+        DeferredReclamation, Domain, DomainExt, DomainNodeRef, Immediate, PrivateDomainExt,
+        Reclaimable, SlotRef,
     },
     loom::{
         sync::atomic::{
@@ -101,7 +103,7 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
         }
         debug_assert!(!ptr.is_null());
         debug_assert_eq!(ptr.tag(), 0, "`ArcPtr` pointers must be aligned to 4");
-        D::with_acquired_node(move |storage, node| {
+        D::with_acquired_thread_node(move |storage, node| {
             if INTO_OWNED || D::BORROW_SLOT_COUNT == 0 {
                 return self.load_with_slot(ptr, storage, node, node.extra_slot());
             }
@@ -121,7 +123,7 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
     fn load_with_slot(
         &self,
         ptr: *mut (),
-        storage: &DomainNode<D>,
+        storage: &D::NodeStorage,
         node: DomainNodeRef<D>,
         slot: SlotRef<D>,
     ) -> ArcPtrBorrow<A, D> {
@@ -159,7 +161,7 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
     fn load_find_available_slot(
         &self,
         ptr: *mut (),
-        storage: &DomainNode<D>,
+        storage: &D::NodeStorage,
         node: DomainNodeRef<D>,
     ) -> ArcPtrBorrow<A, D> {
         let slot = (node.borrow_slots().take(D::BORROW_SLOT_COUNT))
@@ -181,7 +183,7 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
     fn load_slow(
         &self,
         ptr: *mut (),
-        storage: &DomainNode<D>,
+        storage: &D::NodeStorage,
         node: DomainNodeRef<D>,
         slot: SlotRef<D>,
     ) -> ArcPtrBorrow<A, D> {
@@ -192,8 +194,9 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
         // Where `storage` is used for the generation wrap, the node is reloaded from it, so `node` is
         // a dead argument removed by LLVM: 4 arguments, all in registers on 32-bit ARM.
         #[cfg(any(not(target_pointer_width = "64"), hazarc_test_generation_wrap))]
-        // SAFETY: the node of the storage is acquired, see `PrivateDomainExt::with_acquired_node`
-        let node = unsafe { storage.node.get().unwrap_unchecked() };
+        // SAFETY: the node of the storage is acquired, see `PrivateDomainExt::with_acquired_thread_node`
+        let node =
+            unsafe { DomainNodeRef::from_non_null(NonNull::new_unchecked(storage.get_raw())) };
         let loading_ptr = if D::LOADING_GENERATION {
             // Release store, so the slot load following the acquire load in
             // `is_same_atomic_arc` cannot be stale.
@@ -289,7 +292,7 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
         // release, which could reenter `load`.
         #[cfg(any(not(target_pointer_width = "64"), hazarc_test_generation_wrap))]
         if D::LOADING_GENERATION && node.next_loading_generation().get() == 0 {
-            storage.release();
+            drop(storage.replace(None));
         }
         if outdated_or_upgraded != ptr {
             // Acquire, so the ownership transfer happens before the release
@@ -1159,8 +1162,7 @@ stable_atomic_arc_ref_smart_pointer!(
 ///
 /// ```rust
 /// # use std::sync::Arc;
-/// # hazarc::domain!(Domain(reclamation = hazarc::domain::ThresholdReclamation));
-/// # type AtomicArc<T> = hazarc::AtomicArc<T, Domain>;
+/// # use hazarc::AtomicArc;
 /// struct Config {
 ///     inner: AtomicArc<usize>,
 /// }
@@ -1183,8 +1185,7 @@ stable_atomic_arc_ref_smart_pointer!(
 ///
 /// ```rust,compile_fail
 /// # use std::sync::Arc;
-/// # hazarc::domain!(Domain);
-/// # type AtomicArc<T> = hazarc::AtomicArc<T, Domain>;
+/// # use hazarc::AtomicArc;
 /// struct Config {
 ///     inner: AtomicArc<usize>,
 /// }

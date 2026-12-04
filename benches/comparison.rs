@@ -1,6 +1,8 @@
 use std::{
+    cell::Cell,
     hint,
     hint::black_box,
+    mem::{DropGuard, ManuallyDrop},
     sync::{
         atomic::{
             AtomicBool, AtomicUsize,
@@ -14,15 +16,87 @@ use std::{
 use arc_swap::{ArcSwap, ArcSwapOption, Guard};
 use crossbeam_epoch as epoch;
 use divan::Bencher;
+#[cfg(all(feature = "pthread-domain", unix))]
+use hazarc::pthread::{PthreadKey, PthreadKeyCreated};
 use hazarc::{
-    atomic::{ArcPtrBorrow, AtomicArcPtr},
-    domain::{Domain, Membarrier, Reclaimable, ThresholdReclamation},
+    atomic::AtomicArcPtr,
+    domain::{
+        Domain, DomainExt, DomainNode, DomainState, Immediate, Membarrier, Reclaimable, Sequential,
+        ThresholdReclamation,
+    },
+    ArcBorrow, AtomicArc, DefaultDomain,
 };
 
 // TODO
-// The `std` Arc, to be compared with the other crates on the same Arc
-type AtomicArc<T, D> = AtomicArcPtr<Arc<T>, D>;
-type ArcBorrow<T, D> = ArcPtrBorrow<Arc<T>, D>;
+// Declares a domain with a std thread-local node: a const thread-local without destructor (no
+// lazy initialization check on access), released at the thread's exit by the destructor of a
+// second thread-local, registered when the node is acquired.
+macro_rules! domain {
+    ($name:ident, $synchronization:ty, $reclamation:ty $(, $slots:expr)?) => {
+        struct $name;
+        impl Domain for $name {
+            const BORROW_SLOT_COUNT: usize = domain!(@slots $($slots)?);
+            type Synchronization = $synchronization;
+            type Reclamation = $reclamation;
+            type NodeStorage = Cell<Option<DomainNode<Self>>>;
+            fn state() -> &'static DomainState<Self> {
+                // SAFETY: the domain's only state
+                static STATE: DomainState<$name> = unsafe { DomainState::new() };
+                &STATE
+            }
+            #[inline(always)]
+            fn with_thread_node<F: FnOnce(&Self::NodeStorage) -> R, R>(f: F) -> R {
+                thread_local! {
+                    static NODE: ManuallyDrop<Cell<Option<DomainNode<$name>>>> =
+                        const { ManuallyDrop::new(Cell::new(None)) };
+                }
+                // TODO
+                // Wrapped in a `Cell`, which has no niche, see the niche issue of `LocalKey::with`
+                NODE.with(|node| Cell::new(f(node))).into_inner()
+            }
+            fn on_node_acquired() {
+                thread_local! {
+                    static GUARD: DropGuard<(), fn(())> =
+                        DropGuard::new((), |_| $name::release_thread_node());
+                }
+                GUARD.try_with(|_| ()).ok();
+            }
+        }
+    };
+    (@slots) => { DefaultDomain::BORROW_SLOT_COUNT };
+    (@slots $slots:expr) => { $slots };
+}
+
+// TODO
+// Declares a domain with a pthread thread-local node, given by `$init`, e.g.
+// `Self::key().create()`.
+#[cfg(all(feature = "pthread-domain", unix))]
+macro_rules! pthread_domain {
+    ($name:ident, $synchronization:ty, $reclamation:ty; $init:expr) => {
+        struct $name;
+        impl $name {
+            fn key() -> &'static PthreadKey<Self> {
+                static KEY: PthreadKey<$name> = PthreadKey::new();
+                &KEY
+            }
+        }
+        impl Domain for $name {
+            const BORROW_SLOT_COUNT: usize = DefaultDomain::BORROW_SLOT_COUNT;
+            type Synchronization = $synchronization;
+            type Reclamation = $reclamation;
+            type NodeStorage = PthreadKeyCreated<Self>;
+            fn state() -> &'static DomainState<Self> {
+                // SAFETY: the domain's only state
+                static STATE: DomainState<$name> = unsafe { DomainState::new() };
+                &STATE
+            }
+            #[inline(always)]
+            fn with_thread_node<F: FnOnce(&Self::NodeStorage) -> R, R>(f: F) -> R {
+                f(&$init)
+            }
+        }
+    };
+}
 
 trait LoadBench: Default + Send + Sync {
     const SLOT_COUNT: usize = 0;
@@ -223,16 +297,12 @@ where
     }
 }
 #[cfg(all(feature = "pthread-domain", unix))]
-hazarc::pthread_domain!(PthreadDomain(
-    synchronization = Membarrier,
-    reclamation = ThresholdReclamation
-));
+pthread_domain!(PthreadDomain, Membarrier, ThresholdReclamation; Self::key().create());
 #[cfg(all(feature = "pthread-domain", unix))]
-hazarc::pthread_domain! {
-    UnsafePthreadDomain(synchronization = Membarrier, reclamation = ThresholdReclamation);
-    // SAFETY: `UnsafePthreadDomain::pthread_key_create` is called
-    // before using the domain in `hazarc_load_pthread_unsafe`
-    unsafe { Self::pthread_key_already_created() }
+pthread_domain! {
+    UnsafePthreadDomain, Membarrier, ThresholdReclamation;
+    // SAFETY: the key is created before using the domain in `hazarc_load_pthread_unsafe`
+    unsafe { Self::key().assume_created() }
 }
 
 impl LoadBench for RwLock<Arc<usize>> {
@@ -325,10 +395,7 @@ fn epoch_load_contended(b: Bencher) {
 
 #[divan::bench]
 fn hazarc_load(b: Bencher) {
-    hazarc::domain!(D(
-        synchronization = Membarrier,
-        reclamation = ThresholdReclamation
-    ));
+    domain!(D, Membarrier, ThresholdReclamation);
     AtomicArc::<_, D>::bench_load(b, false);
 }
 #[cfg(all(feature = "pthread-domain", unix))]
@@ -339,103 +406,82 @@ fn hazarc_load_pthread(b: Bencher) {
 #[cfg(all(feature = "pthread-domain", unix))]
 #[divan::bench]
 fn hazarc_load_pthread_unsafe(b: Bencher) {
-    UnsafePthreadDomain::pthread_key_create();
+    UnsafePthreadDomain::key().create();
     AtomicArc::<_, UnsafePthreadDomain>::bench_load(b, false);
 }
 #[divan::bench]
 fn hazarc_load_spin(b: Bencher) {
-    hazarc::domain!(D(
-        synchronization = Membarrier,
-        reclamation = ThresholdReclamation
-    ));
+    domain!(D, Membarrier, ThresholdReclamation);
     LoadSpin::<AtomicArc<_, D>>::bench_load(b, false);
 }
 #[divan::bench]
 fn hazarc_load_no_slot(b: Bencher) {
-    hazarc::domain!(D(
-        synchronization = Membarrier,
-        reclamation = ThresholdReclamation
-    ));
+    domain!(D, Membarrier, ThresholdReclamation);
     AtomicArc::<_, D>::bench_load_no_slot(b);
 }
 #[divan::bench]
 fn hazarc_load_no_slot_spin(b: Bencher) {
-    hazarc::domain!(D(
-        synchronization = Membarrier,
-        reclamation = ThresholdReclamation
-    ));
+    domain!(D, Membarrier, ThresholdReclamation);
     LoadSpin::<AtomicArc<_, D>>::bench_load_no_slot(b);
 }
 #[divan::bench]
 fn hazarc_load_none(b: Bencher) {
-    hazarc::domain!(D(
-        synchronization = Membarrier,
-        reclamation = ThresholdReclamation
-    ));
+    domain!(D, Membarrier, ThresholdReclamation);
     AtomicArcPtr::<Option<Arc<_>>, D>::bench_load(b, false);
 }
 #[divan::bench]
 fn hazarc_load_contended(b: Bencher) {
-    hazarc::domain!(D(
-        synchronization = Membarrier,
-        reclamation = ThresholdReclamation
-    ));
+    domain!(D, Membarrier, ThresholdReclamation);
     AtomicArc::<_, D>::bench_load_contended(b, false);
 }
 #[divan::bench(args = [0, 1, 2, 4, 8, 16])]
 fn hazarc_store(b: Bencher, threads: usize) {
-    hazarc::domain!(D(
-        synchronization = Membarrier,
-        reclamation = ThresholdReclamation
-    ));
+    domain!(D, Membarrier, ThresholdReclamation);
     AtomicArc::<_, D>::bench_store(b, threads);
 }
 #[divan::bench(args = [0, 1, 2, 4, 8, 16])]
 fn hazarc_store_contended(b: Bencher, threads: usize) {
-    hazarc::domain!(D(
-        synchronization = Membarrier,
-        reclamation = ThresholdReclamation
-    ));
+    domain!(D, Membarrier, ThresholdReclamation);
     AtomicArc::<_, D>::bench_store_contended(b, threads);
 }
 #[divan::bench]
 fn hazarc_load_sequential(b: Bencher) {
-    hazarc::domain!(D(reclamation = ThresholdReclamation));
+    domain!(D, Sequential, ThresholdReclamation);
     AtomicArc::<_, D>::bench_load(b, false);
 }
 #[divan::bench]
 fn hazarc_load_immediate(b: Bencher) {
-    hazarc::domain!(D);
+    domain!(D, Sequential, Immediate);
     AtomicArc::<_, D>::bench_load(b, false);
 }
 #[divan::bench]
 fn hazarc_load_membarrier_immediate(b: Bencher) {
-    hazarc::domain!(D(synchronization = Membarrier));
+    domain!(D, Membarrier, Immediate);
     AtomicArc::<_, D>::bench_load(b, false);
 }
 #[divan::bench]
 fn hazarc_load_contended_immediate(b: Bencher) {
-    hazarc::domain!(D);
+    domain!(D, Sequential, Immediate);
     AtomicArc::<_, D>::bench_load_contended(b, false);
 }
 #[divan::bench(args = [0, 1, 2, 4, 8, 16])]
 fn hazarc_store_immediate(b: Bencher, threads: usize) {
-    hazarc::domain!(D);
+    domain!(D, Sequential, Immediate);
     AtomicArc::<_, D>::bench_store(b, threads);
 }
 #[divan::bench(args = [0, 1, 2, 4, 8, 16])]
 fn hazarc_store_8_slots_immediate(b: Bencher, threads: usize) {
-    hazarc::domain!(D(slots = 8));
+    domain!(D, Sequential, Immediate, 8);
     AtomicArc::<_, D>::bench_store(b, threads);
 }
 #[divan::bench(args = [0, 1, 2, 4, 8, 16])]
 fn hazarc_store_contended_immediate(b: Bencher, threads: usize) {
-    hazarc::domain!(D);
+    domain!(D, Sequential, Immediate);
     AtomicArc::<_, D>::bench_store_contended(b, threads);
 }
 #[divan::bench(args = [0, 1, 2, 4, 8, 16])]
 fn hazarc_store_contended_8_slots_immediate(b: Bencher, threads: usize) {
-    hazarc::domain!(D(slots = 8));
+    domain!(D, Sequential, Immediate, 8);
     AtomicArc::<_, D>::bench_store_contended(b, threads);
 }
 

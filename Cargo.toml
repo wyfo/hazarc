@@ -53,7 +53,7 @@ bench = false
 [[bench]]
 name = "comparison"
 harness = false
-required-features = ["membarrier"]
+required-features = ["default-domain"]
 
 [lints.rust]
 missing_debug_implementations = "forbid"

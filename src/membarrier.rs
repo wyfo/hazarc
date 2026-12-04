@@ -38,12 +38,6 @@
 ///
 /// On other platforms, `AtomicArc` operations are sequentially consistent, like with
 /// [`Sequential`](crate::domain::Sequential).
-///
-/// # Examples
-///
-/// ```rust
-/// hazarc::domain!(pub(crate) MyDomain(synchronization = hazarc::domain::Membarrier));
-/// ```
 #[derive(Debug)]
 pub struct Membarrier;
 

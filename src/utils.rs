@@ -72,7 +72,7 @@ impl<T> TaggedPtr for *mut T {
 // TODO
 /// Runs the function when the returned guard is dropped, including on unwinding.
 pub(crate) fn defer(f: impl FnOnce()) -> impl Drop {
-    DropGuard::new((), move |()| f())
+    DropGuard::new((), move |_| f())
 }
 
 // TODO

@@ -17,8 +17,7 @@ use crate::{
 ///
 /// ```rust
 /// # use std::sync::Arc;
-/// # hazarc::domain!(Domain);
-/// # type AtomicArc<T> = hazarc::AtomicArc<T, Domain>;
+/// # use hazarc::AtomicArc;
 /// let atomic_arc = Arc::new(AtomicArc::<usize>::from(0));
 /// let mut cache = hazarc::Cache::new(atomic_arc);
 /// assert_eq!(**cache.load(), 0);
@@ -28,9 +27,8 @@ use crate::{
 ///
 /// ```rust
 /// # use std::sync::Arc;
-/// # hazarc::domain!(Domain);
-/// # type AtomicArcPtr<A> = hazarc::atomic::AtomicArcPtr<A, Domain>;
-/// let atomic_arc = Arc::new(AtomicArcPtr::<Option<Arc<usize>>>::none());
+/// # use hazarc::AtomicOptionArc;
+/// let atomic_arc = Arc::new(AtomicOptionArc::<usize>::none());
 /// let mut cache = hazarc::Cache::new(atomic_arc);
 /// assert_eq!(cache.load_opt(), None);
 /// ```
@@ -97,11 +95,11 @@ impl<A: AtomicArcRef> From<A> for Cache<A> {
 mod tests {
     use alloc::sync::Arc;
 
-    use crate::{atomic::AtomicArcPtr, domain, AtomicArc, Cache};
+    use crate::{atomic::AtomicArcPtr, domain::test_domain, AtomicArc, Cache};
 
     #[test]
     fn cache() {
-        domain!(TestDomain(slots = 1));
+        test_domain!(TestDomain);
         let atomic_arc = Arc::new(AtomicArc::<usize, TestDomain>::from(0));
         let mut cache = Cache::new(atomic_arc);
         assert_eq!(**cache.load(), 0);
@@ -112,7 +110,7 @@ mod tests {
 
     #[test]
     fn cache_option() {
-        domain!(TestDomain(slots = 1));
+        test_domain!(TestDomain);
         let atomic_arc = Arc::new(AtomicArcPtr::<Option<Arc<usize>>, TestDomain>::from(0));
         let mut cache = Cache::new(atomic_arc);
         assert_eq!(**cache.load_opt().unwrap(), 0);

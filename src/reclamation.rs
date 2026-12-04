@@ -219,7 +219,7 @@ impl<D: Domain> Retired<D> {
     /// Retires the Arc, to be reclaimed by [`RetiredList::reclaim`]: it is written in the ring of
     /// the thread-local node, see [`RetiredRing`], and the reclamation instance is notified.
     pub(crate) fn retire(self) {
-        D::with_acquired_node(move |_, node| self.retire_in(node));
+        D::with_acquired_thread_node(move |_, node| self.retire_in(node));
         private::Reclamation::on_retire::<D>(&D::state().reclamation);
     }
 

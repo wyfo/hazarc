@@ -13,7 +13,7 @@ pub use std::{cell::Cell, sync::atomic::fence, thread_local};
 use hazarc::{
     arc::ArcPtr,
     atomic::AtomicArcPtr,
-    domain::{Domain, DomainExt, DomainNode},
+    domain::{Domain, DomainExt, DomainNode, DomainNodeStorage},
 };
 // TODO
 // The loom `Arc` detects the leaks, unlike `std::sync::Arc`
@@ -21,20 +21,21 @@ use hazarc::{
 pub use loom::{cell::Cell, sync::atomic::fence, sync::Arc, thread_local};
 
 // TODO
-/// The number of nodes reserved by [`model`]: the tests spawn at most 3 threads.
+/// The maximal number of threads spawned in a [`thread::scope`] (asserted by
+/// [`thread::Scope::spawn`]), each one getting a node reserved by [`model`].
 #[cfg(loom)]
-const RESERVED_NODE_COUNT: usize = 3;
+const LOOM_MAX_THREAD: usize = 3;
 
 #[cfg(loom)]
 std::thread_local! {
     // TODO
-    /// Whether [`model`] acquires a node for each of the first [`RESERVED_NODE_COUNT`] threads
-    /// spawned in an iteration, see [`with_reserved_node`] and [`disable_reserved_nodes`].
+    /// Whether [`model`] acquires a node for each of the threads spawned in an iteration, see [`thread::ON_THREAD_START`] and [`disable_reserved_nodes`].
     static USE_RESERVED_NODES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     // TODO
     /// The nodes reserved by [`model`] for the spawned threads of the iteration, a
-    /// `[DomainNode<D>; RESERVED_NODE_COUNT]` of the model's domain (a static can't be generic),
-    /// in the test's OS thread, which runs all the loom threads.
+    /// `[Cell<Option<DomainNode<D>>>; LOOM_MAX_THREAD]` of the model's domain (a static can't
+    /// be generic), in the test's OS thread, which runs all the loom threads; each node is taken
+    /// into the thread-local storage of its thread at its start, and put back at its end.
     static RESERVED_NODES: std::cell::RefCell<Option<Box<dyn std::any::Any>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -50,19 +51,18 @@ pub fn disable_reserved_nodes() {
 }
 
 // TODO
-/// Calls `f` with the node reserved by [`model`] for the current thread, if any and still acquired
-/// (only under loom, see [`disable_reserved_nodes`]); `D` must be the model's domain.
-pub fn with_reserved_node<D: Domain, R>(f: impl FnOnce(Option<&DomainNode<D>>) -> R) -> R {
-    #[cfg(loom)]
-    if let Some(index) = thread::THREAD_INDEX.with(std::cell::Cell::get) {
-        return RESERVED_NODES.with(|nodes| {
-            return f((nodes.borrow().as_ref())
-                .and_then(|nodes| nodes.downcast_ref::<[DomainNode<D>; RESERVED_NODE_COUNT]>())
-                .and_then(|nodes| nodes.get(index))
-                .filter(|node| node.is_acquired()));
-        });
-    }
-    f(None)
+/// Calls `f` with the cell of the node reserved by [`model`] for the thread `index` of the
+/// iteration; the nodes must be reserved, with `D` the model's domain.
+#[cfg(loom)]
+fn with_reserved_node<D: Domain, R>(
+    index: usize,
+    f: impl FnOnce(&std::cell::Cell<Option<DomainNode<D>>>) -> R,
+) -> R {
+    RESERVED_NODES.with(|nodes| {
+        f(&(nodes.borrow().as_ref().unwrap())
+            .downcast_ref::<[std::cell::Cell<Option<DomainNode<D>>>; LOOM_MAX_THREAD]>()
+            .unwrap()[index])
+    })
 }
 
 // TODO
@@ -93,7 +93,7 @@ pub trait ModelDomain: Domain {
 /// Loom doesn't support `SeqCst` operations, so domains without asymmetric barriers, which rely
 /// on them, are skipped.
 ///
-/// See [`with_reserved_node`].
+/// See [`disable_reserved_nodes`].
 pub fn model<D: ModelDomain>(f: impl Fn() + Sync + Send + 'static) {
     #[cfg(not(loom))]
     {
@@ -109,22 +109,31 @@ pub fn model<D: ModelDomain>(f: impl Fn() + Sync + Send + 'static) {
         != std::any::TypeId::of::<hazarc::domain::Sequential>()
     {
         let use_reserved_nodes = USE_RESERVED_NODES.with(std::cell::Cell::get);
-        thread::RELEASE_NODE.with(|release| {
-            release.set(Some(|| {
-                if with_reserved_node::<D, _>(|node| node.is_none()) {
-                    D::release_node();
-                }
-            }));
+        let on_start: Option<fn(usize)> = use_reserved_nodes.then_some(|index| {
+            with_reserved_node::<D, _>(index, |reserved| {
+                D::with_thread_node(|storage| drop(storage.replace(reserved.take())));
+            });
         });
+        let on_end = if use_reserved_nodes {
+            |index| {
+                with_reserved_node::<D, _>(index, |reserved| {
+                    reserved.set(D::with_thread_node(|storage| storage.replace(None)));
+                });
+            }
+        } else {
+            |_| D::release_thread_node()
+        };
+        thread::ON_THREAD_START.with(|cell| cell.set(on_start));
+        thread::ON_THREAD_END.with(|cell| cell.set(Some(on_end)));
         let _delaying = delayed_dealloc::Delaying::start();
         loom::model(move || {
             if use_reserved_nodes {
-                let nodes: [DomainNode<D>; RESERVED_NODE_COUNT] = Default::default();
-                nodes.iter().for_each(DomainNode::acquire);
+                let nodes: [std::cell::Cell<Option<DomainNode<D>>>; LOOM_MAX_THREAD] =
+                    [(); LOOM_MAX_THREAD].map(|()| std::cell::Cell::new(Some(D::acquire_node())));
                 RESERVED_NODES.with(|reserved| *reserved.borrow_mut() = Some(Box::new(nodes)));
             }
             f();
-            D::release_node();
+            D::release_thread_node();
             // TODO
             // The reserved nodes are released by their drop
             RESERVED_NODES.with(|reserved| reserved.borrow_mut().take());
@@ -265,17 +274,16 @@ pub mod thread {
 
     std::thread_local! {
         // TODO
-        /// The release of the thread-local node of the model's domain, unless the thread uses its
-        /// reserved node, set by `model` in the test's OS thread, which runs all the loom threads,
-        /// and called at the end of the spawned threads.
-        pub(super) static RELEASE_NODE: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
-    }
-
-    loom::thread_local! {
+        /// Called at the start of the spawned threads with their index in the scope: installs the
+        /// node reserved for the thread in the thread-local storage of the model's domain; `None`
+        /// without reserved nodes. Set by `model` in the test's OS thread, which runs all the loom
+        /// threads.
+        pub(super) static ON_THREAD_START: std::cell::Cell<Option<fn(usize)>> = const { std::cell::Cell::new(None) };
         // TODO
-        /// The index of the current loom thread in its scope, i.e. of its reserved node, see
-        /// [`super::with_reserved_node`].
-        pub(super) static THREAD_INDEX: std::cell::Cell<Option<usize>> = std::cell::Cell::new(None);
+        /// Called at the end of the spawned threads with their index in the scope: puts the
+        /// thread-local node back in its reservation, or releases it without reserved nodes. Set by
+        /// `model`.
+        pub(super) static ON_THREAD_END: std::cell::Cell<Option<fn(usize)>> = const { std::cell::Cell::new(None) };
     }
 
     /// Type-erased thread result.
@@ -320,6 +328,11 @@ pub mod thread {
         ) -> ScopedJoinHandle<'scope, T> {
             let mut handles = self.handles.0.borrow_mut();
             let handle_idx = handles.len();
+            assert!(
+                handle_idx < super::LOOM_MAX_THREAD,
+                "more than {} threads spawned in a scope",
+                super::LOOM_MAX_THREAD
+            );
             let dummy = self.dummy.clone();
             handles.push(Some(spawn(unsafe {
                 core::mem::transmute::<
@@ -328,7 +341,9 @@ pub mod thread {
                 >(Box::new(move || {
                     // https://github.com/tokio-rs/loom/issues/392
                     dummy.store(1, loom::sync::atomic::Ordering::Relaxed);
-                    THREAD_INDEX.with(|index| index.set(Some(handle_idx)));
+                    if let Some(on_start) = ON_THREAD_START.with(std::cell::Cell::get) {
+                        on_start(handle_idx);
+                    }
                     // https://github.com/tokio-rs/loom/issues/417
                     let result = catch_unwind(AssertUnwindSafe(|| {
                         core::mem::transmute::<
@@ -337,12 +352,10 @@ pub mod thread {
                         >(Box::new(f()))
                     }));
                     // TODO
-                    // Without reserved node (none, or released by the generation wrap of a load),
-                    // the thread-local node is released before publishing the result, as loom
-                    // drops the thread-locals after, so the release would not happen before the
-                    // join, and `deallocate` at the end of the model could observe the node in
-                    // use; a reserved node is released by `model`.
-                    RELEASE_NODE.with(std::cell::Cell::get).unwrap()();
+                    // Before publishing the result, as loom drops the thread-locals after, so the
+                    // release would not happen before the join, and `deallocate` at the end of the
+                    // model could observe the node in use; a reserved node is released by `model`.
+                    ON_THREAD_END.with(std::cell::Cell::get).unwrap()(handle_idx);
                     result
                 }))
             })));

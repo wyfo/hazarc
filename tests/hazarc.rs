@@ -17,28 +17,36 @@ type AtomicArc<T, D> = AtomicArcPtr<Arc<T>, D>;
 type AtomicOptionArc<T, D> = AtomicArcPtr<Option<Arc<T>>, D>;
 
 // TODO
-/// Declares the domain `TestDomain`, whose thread-local node is a thread-local with a destructor,
-/// or, under loom, the node reserved by [`model`] for the spawned thread, see
-/// [`crate::loom::with_reserved_node`].
+/// Declares the domain `TestDomain`, whose thread-local node is a thread-local with a destructor;
+/// under loom, [`model`] installs in it the node reserved for each spawned thread.
 macro_rules! test_domain {
     ($slots:literal, $synchronization:ty, $reclamation:ty) => {
         #[derive(Debug)]
         struct TestDomain;
         crate::loom::thread_local! {
-            static NODE: DomainNode<TestDomain> = DomainNode::new();
+            static NODE: std::cell::Cell<Option<DomainNode<TestDomain>>> =
+                std::cell::Cell::new(None);
         }
         impl Domain for TestDomain {
             const BORROW_SLOT_COUNT: usize = $slots;
             type Synchronization = $synchronization;
             type Reclamation = $reclamation;
             fn state() -> &'static hazarc::domain::DomainState<Self> {
-                hazarc::__static_state!(TestDomain)
+                #[cfg(not(loom))]
+                // SAFETY: the domain's only state
+                static STATE: hazarc::domain::DomainState<TestDomain> =
+                    unsafe { hazarc::domain::DomainState::new() };
+                #[cfg(loom)]
+                ::loom::lazy_static! {
+                    // SAFETY: the domain's only state
+                    static ref STATE: hazarc::domain::DomainState<TestDomain> =
+                        unsafe { hazarc::domain::DomainState::new() };
+                }
+                &STATE
             }
-            fn with_node<F: FnOnce(&DomainNode<Self>) -> R, R>(f: F) -> R {
-                crate::loom::with_reserved_node(|node| match node {
-                    Some(node) => f(node),
-                    None => NODE.with(f),
-                })
+            type NodeStorage = std::cell::Cell<Option<DomainNode<Self>>>;
+            fn with_thread_node<F: FnOnce(&Self::NodeStorage) -> R, R>(f: F) -> R {
+                NODE.with(f)
             }
         }
     };
@@ -597,7 +605,7 @@ fn reuse_slot_dropped_in_another_thread<D: ModelDomain>(
     model::<D>(|| {
         // TODO
         // Allocated before the threads, which still acquire and release them
-        D::state().reserve(3);
+        D::state().preallocate_nodes(3);
         let atomic_arc = AtomicArc::<WriteOnDrop, D>::new(Arc::new(WriteOnDrop::new()));
         let borrow = atomic_arc.load();
         // Wrap the round-robin around, so the next load reuses the slot of `borrow`
@@ -605,7 +613,7 @@ fn reuse_slot_dropped_in_another_thread<D: ModelDomain>(
             drop(atomic_arc.load());
         }
         // The node is reused by the next loading thread
-        D::release_node();
+        D::release_thread_node();
         thread::scope(|s| {
             s.spawn(move || drop(borrow));
             s.spawn(|| {
@@ -632,7 +640,7 @@ fn reused_slot_borrow_happens_before_drop<D: ModelDomain>(
     let other = AtomicArc::<usize, D>::new(Arc::new(0));
     let borrow = atomic_arc.load();
     // The node is reused by the next loading thread
-    D::release_node();
+    D::release_thread_node();
     // Relaxed flags, so the threads are ordered without being synchronized
     let wait = |flag: &AtomicBool| {
         while !flag.load(Relaxed) {
@@ -679,10 +687,10 @@ fn drop_atomic_arc_concurrent_borrow_drop<D: ModelDomain>(
     model::<D>(|| {
         // TODO
         // Allocated before the threads, which still acquire and release them
-        D::state().reserve(3);
+        D::state().preallocate_nodes(3);
         let atomic_arc = AtomicArc::<WriteOnDrop, D>::new(Arc::new(WriteOnDrop::new()));
         let borrow = atomic_arc.load();
-        D::release_node();
+        D::release_thread_node();
         thread::scope(|s| {
             s.spawn(move || drop(atomic_arc));
             s.spawn(move || {
@@ -887,7 +895,8 @@ fn panic_during_write_scan() {
     /// at the beginning of the first swap scan following the first load.
     struct PanickingDomain;
     thread_local! {
-        static NODE: DomainNode<PanickingDomain> = const { DomainNode::new() };
+        static NODE: std::cell::Cell<Option<DomainNode<PanickingDomain>>> =
+            const { std::cell::Cell::new(None) };
     }
     impl Domain for PanickingDomain {
         const BORROW_SLOT_COUNT: usize = 1;
@@ -902,7 +911,8 @@ fn panic_during_write_scan() {
             }
             &LIST
         }
-        fn with_node<F: FnOnce(&DomainNode<Self>) -> R, R>(f: F) -> R {
+        type NodeStorage = std::cell::Cell<Option<DomainNode<Self>>>;
+        fn with_thread_node<F: FnOnce(&Self::NodeStorage) -> R, R>(f: F) -> R {
             NODE.with(f)
         }
     }
