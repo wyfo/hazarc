@@ -81,7 +81,7 @@ jobs:
           - aarch64-apple-darwin
           - aarch64-apple-ios
         rcpc: [false]
-        # Process-wide memory barriers are only used on AArch64 with `rcpc`
+        # The acquire loads after a release store differ on AArch64 with and without `rcpc`
         include:
           - target: aarch64-pc-windows-msvc
             rcpc: true
@@ -152,11 +152,20 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
+        rcpc: [false]
+        # The acquire loads after a release store differ on AArch64 with and without `rcpc`
+        include:
+          - os: ubuntu-24.04-arm
+            rcpc: true
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
       - name: update toolchain
         run: rustup update stable && rustup default stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: benchmark-${{ matrix.rcpc }}
       - name: benchmark
         run: cargo bench --all-features -- --min-time 1
+        env:
+          RUSTFLAGS: ${{ matrix.rcpc && '-C target-feature=+rcpc' || '' }}

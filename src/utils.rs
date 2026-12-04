@@ -20,7 +20,7 @@ use core::{
 use crate::msrv::{prelude::*, StrictProvenance};
 use crate::{
     loom::sync::atomic::{
-        AtomicPtr,
+        fence, AtomicPtr, AtomicUsize,
         Ordering::{Acquire, Relaxed, Release},
     },
     msrv::{mem::DropGuard, ptr},
@@ -74,6 +74,37 @@ impl<T> TaggedPtr for *mut T {
 pub(crate) fn defer(f: impl FnOnce()) -> impl Drop {
     DropGuard::new((), move |_| f())
 }
+
+// TODO
+/// Acquire load, typically following a Release store or RMW whose store-load ordering is not
+/// needed (left to the asymmetric barriers, or not required at all).
+///
+/// On AArch64 without `rcpc`, `load(Acquire)` is an `ldar`, which waits for the earlier `stlr`
+/// (store buffer drain), whereas `load(Relaxed)` + `fence(Acquire)` (`ldr; dmb ishld`) doesn't
+/// order it, like the `ldapr` of `rcpc`; it is otherwise strictly stronger than `load(Acquire)`.
+pub(crate) trait LoadAcquire {
+    type Value;
+    fn load_acquire(&self) -> Self::Value;
+}
+
+macro_rules! impl_load_acquire {
+    ($([$($generic:tt)*] $atomic:ty => $value:ty),* $(,)?) => {$(
+        impl<$($generic)*> LoadAcquire for $atomic {
+            type Value = $value;
+            #[inline(always)]
+            fn load_acquire(&self) -> Self::Value {
+                if cfg!(all(target_arch = "aarch64", not(target_feature = "rcpc"))) {
+                    let value = self.load(Relaxed);
+                    fence(Acquire);
+                    value
+                } else {
+                    self.load(Acquire)
+                }
+            }
+        }
+    )*};
+}
+impl_load_acquire!([] AtomicUsize => usize, [T] AtomicPtr<T> => *mut T);
 
 // TODO
 /// Aborts, with the given message, if the counter is about to overflow.
