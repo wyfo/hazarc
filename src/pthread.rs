@@ -145,7 +145,7 @@ unsafe impl<D: Domain> DomainNodeStorage for PthreadKeyCreated<D> {
     }
 }
 
-#[cfg(all(test, not(loom)))]
+#[cfg(all(test, feature = "std", not(loom)))]
 mod tests {
     use std::{cell::Cell, sync::Barrier, thread};
 

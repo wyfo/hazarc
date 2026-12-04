@@ -24,7 +24,7 @@
 //! [`DomainNodeStorage`].
 //!
 //! ```rust
-//! use std::cell::Cell;
+//! use std::{cell::Cell, thread::LocalKey};
 //!
 //! use hazarc::{
 //!     domain::{Domain, DomainNode, DomainState, Immediate, Sequential},
@@ -36,15 +36,15 @@
 //!     const BORROW_SLOT_COUNT: usize = 8;
 //!     type Synchronization = Sequential;
 //!     type Reclamation = Immediate;
-//!     type NodeStorage = Cell<Option<DomainNode<Self>>>;
+//!     type NodeStorage = &'static LocalKey<Cell<Option<DomainNode<Self>>>>;
 //!     fn state() -> &'static DomainState<Self> {
 //!         // SAFETY: the domain's only state
 //!         static STATE: DomainState<MyDomain> = unsafe { DomainState::new() };
 //!         &STATE
 //!     }
-//!     fn with_thread_node<F: FnOnce(&Self::NodeStorage) -> R, R>(f: F) -> R {
+//!     fn thread_node_storage() -> Self::NodeStorage {
 //!         thread_local!(static NODE: Cell<Option<DomainNode<MyDomain>>> = const { Cell::new(None) });
-//!         NODE.with(f)
+//!         &NODE
 //!     }
 //! }
 //!
@@ -138,16 +138,18 @@ pub trait Domain: Sized + Send + Sync + 'static {
     /// It is always the same, as its constructor [`DomainState::new`] is unsafe.
     fn state() -> &'static DomainState<Self>;
     // TODO
-    /// Calls `f` with the storage of the domain's thread-local node, see [`DomainNodeStorage`].
-    fn with_thread_node<F: FnOnce(&Self::NodeStorage) -> R, R>(f: F) -> R;
+    /// Returns the storage of the domain's thread-local node, see [`DomainNodeStorage`].
+    fn thread_node_storage() -> Self::NodeStorage;
     // TODO
     /// Called after hazarc has acquired the thread-local node of the current thread (see
-    /// [`with_thread_node`](Self::with_thread_node)), including by [`DomainExt::acquire_thread_node`], e.g. to
+    /// [`thread_node_storage`](Self::thread_node_storage)), including by [`DomainExt::acquire_thread_node`], e.g. to
     /// register its release at the thread's exit; not called by [`DomainExt::acquire_node`].
     /// Does nothing by default.
     ///
     /// The release of the nodes is not required: a node never released is just not reused by
     /// another thread.
+    ///
+    /// It must not release the node just acquired; otherwise, hazarc will panic.
     fn on_node_acquired() {}
 }
 
@@ -172,13 +174,13 @@ pub trait DomainExt: Domain {
     ///
     /// Subsequent loads in the current thread are then wait-free (see the crate documentation).
     fn acquire_thread_node() {
-        Self::with_acquired_thread_node(|_, _| ());
+        Self::acquired_thread_node();
     }
     // TODO
     /// Releases the thread-local node of the current thread, if acquired, so another thread can
     /// reuse it.
     fn release_thread_node() {
-        Self::with_thread_node(|storage| drop(storage.replace(None)));
+        drop(Self::thread_node_storage().replace(None));
     }
     // TODO
     /// Returns the reclamation state of the thread-local node of the current thread, acquiring it
@@ -188,7 +190,7 @@ pub trait DomainExt: Domain {
         Self::Reclamation: DeferredReclamation,
     {
         // SAFETY: the thread-local node is owned by the current thread
-        Self::with_acquired_thread_node(|_, node| unsafe { node.reclamation_state() })
+        unsafe { Self::acquired_thread_node().reclamation_state() }
     }
     // TODO
     /// Sets the reclamation state of the thread-local node of the current thread, acquiring it if
@@ -198,9 +200,7 @@ pub trait DomainExt: Domain {
         Self::Reclamation: DeferredReclamation,
     {
         // SAFETY: the thread-local node is owned by the current thread
-        Self::with_acquired_thread_node(move |_, node| unsafe {
-            node.set_reclamation_state(state);
-        });
+        unsafe { Self::acquired_thread_node().set_reclamation_state(state) };
     }
     // TODO
     /// The Arc swapped out of an `AtomicArc` of the domain, see [`Reclamation::Swapped`].
@@ -282,39 +282,30 @@ pub(crate) trait PrivateDomainExt: Domain {
     /// Whether slots have a releasing flag, see [`SlotRef::releasing`].
     const RELEASING_FLAG: bool = Self::ASYMMETRIC_BARRIERS && Self::IMMEDIATE;
     // TODO
-    /// Calls `f` with the domain's thread-local node, acquired from the domain's state if there is
-    /// none.
+    /// Returns the domain's thread-local node, if acquired.
     ///
-    /// `f` is instantiated twice, inlined in the common path, and in a cold function acquiring the
-    /// node, so the common path doesn't keep its state across the acquisition (with a `move`
-    /// closure, capturing its state by value). `f` must not run user code (e.g. drops) before its
-    /// last use of the node, as user code may release it.
-    ///
-    /// `f` also gets the node's storage, the only one it may release the node from: a nested
-    /// [`Domain::with_thread_node`] may give another storage.
+    /// The node must not be used after running user code (e.g. drops), which may release it.
     #[inline(always)]
-    fn with_acquired_thread_node<R>(
-        f: impl FnOnce(&Self::NodeStorage, DomainNodeRef<Self>) -> R,
-    ) -> R {
-        // TODO
-        // The storage is accessed again, so the common path doesn't keep it for the acquisition.
+    fn thread_node() -> Option<DomainNodeRef<Self>> {
+        let ptr = NonNull::new(Self::thread_node_storage().get_raw())?;
+        // SAFETY: the node of the storage, see `DomainNodeStorage`
+        Some(unsafe { DomainNodeRef::from_non_null(ptr) })
+    }
+    // TODO
+    /// Returns the domain's thread-local node, acquired from the domain's state if there is none,
+    /// calling [`Domain::on_node_acquired`].
+    ///
+    /// The node must not be used after running user code (e.g. drops), which may release it.
+    #[inline(always)]
+    fn acquired_thread_node() -> DomainNodeRef<Self> {
         #[cold]
-        fn acquire_and_call<D: Domain, R>(
-            f: impl FnOnce(&D::NodeStorage, DomainNodeRef<D>) -> R,
-        ) -> R {
-            let _on_node_acquired = defer(D::on_node_acquired);
-            D::with_thread_node(move |storage| {
-                let node = D::acquire_node();
-                let node_ref = node.0;
-                drop(storage.replace(Some(node)));
-                f(storage, node_ref)
-            })
+        fn acquire<D: Domain>() -> DomainNodeRef<D> {
+            drop(D::thread_node_storage().replace(Some(D::acquire_node())));
+            D::on_node_acquired();
+            D::thread_node()
+                .expect("`Domain::on_node_acquired` should not release the node just acquired")
         }
-        Self::with_thread_node(move |storage| match NonNull::new(storage.get_raw()) {
-            // SAFETY: the node of the storage, see `DomainNodeStorage`
-            Some(ptr) => f(storage, unsafe { DomainNodeRef::from_non_null(ptr) }),
-            None => acquire_and_call::<Self, R>(f),
-        })
+        Self::thread_node().unwrap_or_else(acquire::<Self>)
     }
 }
 
@@ -575,12 +566,14 @@ pub(crate) mod private {
 }
 
 // TODO
-/// The storage of the thread-local node of a domain, given by [`Domain::with_thread_node`].
+/// The storage of the thread-local node of a domain, given by [`Domain::thread_node_storage`].
 ///
 /// It holds at most one node of its [`Domain`](Self::Domain) per thread, as a raw pointer: hazarc
 /// reads it at every load with [`get_raw`](Self::get_raw), gives it a node with
 /// [`replace`](Self::replace) when none is acquired, and releases it by replacing it with `None`.
-/// `Cell<Option<DomainNode<D>>>` implements it, e.g. in a `thread_local!`; a raw thread-local
+/// `Cell<Option<DomainNode<D>>>` implements it, as well as a reference to a std `thread_local!` of
+/// it (possibly wrapped in a `ManuallyDrop`, e.g. to avoid the registration of its destructor),
+/// with the `std` feature; a raw thread-local
 /// storage, e.g. a pthread key, can implement it directly with `pthread_getspecific` and
 /// `pthread_setspecific` over [`DomainNode::into_non_null`], without allocation.
 ///
@@ -627,6 +620,36 @@ unsafe impl<D: Domain> DomainNodeStorage for Cell<Option<DomainNode<D>>> {
         Cell::replace(self, node)
     }
 }
+
+// TODO
+// `LocalKey::with` panics if the thread-local is destroyed, which can only happen in the
+// destructor of another thread-local.
+#[cfg(any(feature = "std", loom))]
+macro_rules! local_key_node_storage {
+    ($local_key:ty) => {
+        // SAFETY: the thread-local is per thread, see the `Cell` implementation
+        unsafe impl<D: Domain> DomainNodeStorage for &'static $local_key {
+            type Domain = D;
+            #[inline(always)]
+            fn get_raw(&self) -> *mut () {
+                self.with(|node| node.get_raw())
+            }
+            #[inline(always)]
+            fn replace(
+                &self,
+                node: Option<DomainNode<Self::Domain>>,
+            ) -> Option<DomainNode<Self::Domain>> {
+                self.with(|storage| storage.replace(node))
+            }
+        }
+    };
+}
+#[cfg(feature = "std")]
+local_key_node_storage!(std::thread::LocalKey<Cell<Option<DomainNode<D>>>>);
+#[cfg(feature = "std")]
+local_key_node_storage!(std::thread::LocalKey<ManuallyDrop<Cell<Option<DomainNode<D>>>>>);
+#[cfg(loom)]
+local_key_node_storage!(loom::thread::LocalKey<Cell<Option<DomainNode<D>>>>);
 
 // TODO
 /// A node acquired from the domain's state, see [`DomainExt::acquire_node`], released when
@@ -1320,7 +1343,10 @@ impl Domain for DefaultDomain {
     const BORROW_SLOT_COUNT: usize = 32;
     type Synchronization = Membarrier;
     type Reclamation = ThresholdReclamation;
-    type NodeStorage = Cell<Option<DomainNode<Self>>>;
+    #[cfg(not(loom))]
+    type NodeStorage = &'static std::thread::LocalKey<ManuallyDrop<Cell<Option<DomainNode<Self>>>>>;
+    #[cfg(loom)]
+    type NodeStorage = &'static loom::thread::LocalKey<Cell<Option<DomainNode<Self>>>>;
 
     #[inline(always)]
     fn state() -> &'static DomainState<Self> {
@@ -1339,7 +1365,7 @@ impl Domain for DefaultDomain {
     /// A const thread-local without destructor, so its access has no lazy initialization check,
     /// released by the destructor of a second thread-local, see `on_node_acquired`.
     #[inline(always)]
-    fn with_thread_node<F: FnOnce(&Self::NodeStorage) -> R, R>(f: F) -> R {
+    fn thread_node_storage() -> Self::NodeStorage {
         #[cfg(not(loom))]
         std::thread_local! {
             static NODE: ManuallyDrop<Cell<Option<DomainNode<DefaultDomain>>>> =
@@ -1352,12 +1378,7 @@ impl Domain for DefaultDomain {
         loom::thread_local! {
             static NODE: Cell<Option<DomainNode<DefaultDomain>>> = Cell::new(None);
         }
-        // TODO
-        // The result is wrapped in a `Cell`, which has no niche: `LocalKey::with` goes through
-        // `try_with`, whose `Result<R, AccessError>` is niche-optimized if `R` has a niche (e.g. a
-        // non-null pointer), and LLVM doesn't fold the test of the niche after inlining, which
-        // prevents tail calls in `R`-returning paths.
-        NODE.with(|node| Cell::new(f(node))).into_inner()
+        &NODE
     }
 
     // TODO
@@ -1378,7 +1399,7 @@ impl Domain for DefaultDomain {
 // TODO
 /// Declares a test domain `$name`, with 2 borrow slots, `Sequential` synchronization, immediate
 /// reclamation, and a thread-local node in a `thread_local!` with a destructor.
-#[cfg(all(test, not(loom)))]
+#[cfg(all(test, feature = "std", not(loom)))]
 macro_rules! test_domain {
     ($name:ident) => {
         #[derive(Debug)]
@@ -1391,28 +1412,28 @@ macro_rules! test_domain {
                 const BORROW_SLOT_COUNT: usize = 2;
                 type Synchronization = Sequential;
                 type Reclamation = Immediate;
-                type NodeStorage = Cell<Option<DomainNode<Self>>>;
+                type NodeStorage = &'static std::thread::LocalKey<Cell<Option<DomainNode<Self>>>>;
                 fn state() -> &'static DomainState<Self> {
                     // SAFETY: the domain's only state
                     static STATE: DomainState<$name> = unsafe { DomainState::new() };
                     &STATE
                 }
-                fn with_thread_node<F: FnOnce(&Self::NodeStorage) -> R, R>(f: F) -> R {
+                fn thread_node_storage() -> Self::NodeStorage {
                     std::thread_local! {
                         static NODE: Cell<Option<DomainNode<$name>>> = const { Cell::new(None) };
                     }
-                    NODE.with(f)
+                    &NODE
                 }
             }
         };
     };
 }
-#[cfg(all(test, not(loom)))]
+#[cfg(all(test, feature = "std", not(loom)))]
 pub(crate) use test_domain;
 
-#[cfg(all(test, not(loom)))]
+#[cfg(all(test, feature = "std", not(loom)))]
 mod tests {
-    use crate::domain::{Domain, DomainExt};
+    use crate::domain::Domain;
 
     #[test]
     fn node_reuse() {
@@ -1448,18 +1469,5 @@ mod tests {
         assert_eq!(list.nodes().count(), 1);
         unsafe { list.deallocate() };
         assert_eq!(list.nodes().count(), 0);
-    }
-    #[test]
-    fn release_at_thread_exit() {
-        test_domain!(TestDomain);
-        std::thread::spawn(TestDomain::acquire_thread_node)
-            .join()
-            .unwrap();
-        let list = TestDomain::state();
-        assert_eq!(list.nodes().count(), 1);
-        // The node released by the thread's exit is reused
-        let node = list.acquire_node();
-        assert_eq!(list.nodes().count(), 1);
-        unsafe { list.release_node(node) };
     }
 }

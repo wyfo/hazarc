@@ -1,11 +1,13 @@
-use std::{any::TypeId, borrow::Borrow, mem::ManuallyDrop, ptr, sync::Arc as StdArc};
+use std::{
+    any::TypeId, borrow::Borrow, cell::Cell as StdCell, mem::ManuallyDrop, ptr, sync::Arc as StdArc,
+};
 
 #[cfg(all(feature = "membarrier", not(miri), not(loom)))]
 use hazarc::domain::Membarrier as TestBarriers;
 use hazarc::{
     arc::ArcPtr,
     atomic::{ArcPtrBorrow, AtomicArcPtr},
-    domain::{Domain, DomainExt, DomainNode, Immediate, Reclaimable},
+    domain::{Domain, DomainExt, DomainNode, DomainState, Immediate, Reclaimable},
 };
 use rstest::rstest;
 
@@ -23,30 +25,27 @@ macro_rules! test_domain {
     ($slots:literal, $synchronization:ty, $reclamation:ty) => {
         #[derive(Debug)]
         struct TestDomain;
-        crate::loom::thread_local! {
-            static NODE: std::cell::Cell<Option<DomainNode<TestDomain>>> =
-                std::cell::Cell::new(None);
-        }
         impl Domain for TestDomain {
             const BORROW_SLOT_COUNT: usize = $slots;
             type Synchronization = $synchronization;
             type Reclamation = $reclamation;
-            fn state() -> &'static hazarc::domain::DomainState<Self> {
+            fn state() -> &'static DomainState<Self> {
                 #[cfg(not(loom))]
                 // SAFETY: the domain's only state
-                static STATE: hazarc::domain::DomainState<TestDomain> =
-                    unsafe { hazarc::domain::DomainState::new() };
+                static STATE: DomainState<TestDomain> = unsafe { DomainState::new() };
                 #[cfg(loom)]
                 ::loom::lazy_static! {
                     // SAFETY: the domain's only state
-                    static ref STATE: hazarc::domain::DomainState<TestDomain> =
-                        unsafe { hazarc::domain::DomainState::new() };
+                    static ref STATE: DomainState<TestDomain> = unsafe { DomainState::new() };
                 }
                 &STATE
             }
-            type NodeStorage = std::cell::Cell<Option<DomainNode<Self>>>;
-            fn with_thread_node<F: FnOnce(&Self::NodeStorage) -> R, R>(f: F) -> R {
-                NODE.with(f)
+            type NodeStorage = &'static crate::loom::LocalKey<StdCell<Option<DomainNode<Self>>>>;
+            fn thread_node_storage() -> Self::NodeStorage {
+                crate::loom::thread_local! {
+                    static NODE: StdCell<Option<DomainNode<TestDomain>>> = StdCell::new(None);
+                }
+                &NODE
             }
         }
     };
@@ -888,16 +887,10 @@ fn panic_during_write_scan() {
         sync::atomic::{AtomicUsize, Ordering::Relaxed},
     };
 
-    use hazarc::domain::DomainState;
-
     // TODO
     /// Isolated domain with one borrow slot, whose `state` panics on its second call, i.e.
     /// at the beginning of the first swap scan following the first load.
     struct PanickingDomain;
-    thread_local! {
-        static NODE: std::cell::Cell<Option<DomainNode<PanickingDomain>>> =
-            const { std::cell::Cell::new(None) };
-    }
     impl Domain for PanickingDomain {
         const BORROW_SLOT_COUNT: usize = 1;
         type Synchronization = hazarc::domain::Sequential;
@@ -911,9 +904,13 @@ fn panic_during_write_scan() {
             }
             &LIST
         }
-        type NodeStorage = std::cell::Cell<Option<DomainNode<Self>>>;
-        fn with_thread_node<F: FnOnce(&Self::NodeStorage) -> R, R>(f: F) -> R {
-            NODE.with(f)
+        type NodeStorage = &'static std::thread::LocalKey<StdCell<Option<DomainNode<Self>>>>;
+        fn thread_node_storage() -> Self::NodeStorage {
+            thread_local! {
+                static NODE: StdCell<Option<DomainNode<PanickingDomain>>> =
+                    const { StdCell::new(None) };
+            }
+            &NODE
         }
     }
 

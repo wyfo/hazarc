@@ -12,9 +12,10 @@ rust-version = "1.65"
 
 [features]
 default = ["default-domain"]
-default-domain = ["membarrier"]
+default-domain = ["std", "membarrier"]
 membarrier = ["dep:libc", "dep:mach2", "dep:windows-sys"]
 pthread-domain = ["dep:libc"]
+std = []
 thread-executor = []
 tokio-executor = ["dep:tokio"]
 serde = ["dep:serde"]
@@ -49,6 +50,10 @@ rstest = "0.27.0"
 
 [lib]
 bench = false
+
+[[test]]
+name = "hazarc"
+required-features = ["std"]
 
 [[bench]]
 name = "comparison"

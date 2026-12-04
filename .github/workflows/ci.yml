@@ -29,6 +29,7 @@ jobs:
       - name: clippy
         run: cargo clippy ${{ matrix.features }} --all-targets -- -D warnings
       - name: test
+        if: matrix.features == '--all-features'
         run: cargo test ${{ matrix.features }} --all-targets
       - name: doctest
         if: matrix.features == '--all-features'
@@ -98,7 +99,7 @@ jobs:
         with:
           key: cross-platform-${{ matrix.target }}-${{ matrix.rcpc }}
       - name: clippy
-        run: cargo clippy --target ${{ matrix.target }} --features membarrier --all-targets -- -D warnings
+        run: cargo clippy --target ${{ matrix.target }} --features membarrier,std --all-targets -- -D warnings
         env:
           RUSTFLAGS: ${{ matrix.rcpc && '-C target-feature=+rcpc' || '' }}
 

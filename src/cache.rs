@@ -91,7 +91,7 @@ impl<A: AtomicArcRef> From<A> for Cache<A> {
     }
 }
 
-#[cfg(all(test, not(loom)))]
+#[cfg(all(test, feature = "std", not(loom)))]
 mod tests {
     use alloc::sync::Arc;
 

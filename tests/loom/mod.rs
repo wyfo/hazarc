@@ -8,7 +8,7 @@ pub use std::sync::Arc;
 #[cfg(not(loom))]
 pub use std::thread;
 #[cfg(not(loom))]
-pub use std::{cell::Cell, sync::atomic::fence, thread_local};
+pub use std::{cell::Cell, sync::atomic::fence, thread::LocalKey, thread_local};
 
 use hazarc::{
     arc::ArcPtr,
@@ -18,7 +18,7 @@ use hazarc::{
 // TODO
 // The loom `Arc` detects the leaks, unlike `std::sync::Arc`
 #[cfg(loom)]
-pub use loom::{cell::Cell, sync::atomic::fence, sync::Arc, thread_local};
+pub use loom::{cell::Cell, sync::atomic::fence, sync::Arc, thread::LocalKey, thread_local};
 
 // TODO
 /// The maximal number of threads spawned in a [`thread::scope`] (asserted by
@@ -111,13 +111,13 @@ pub fn model<D: ModelDomain>(f: impl Fn() + Sync + Send + 'static) {
         let use_reserved_nodes = USE_RESERVED_NODES.with(std::cell::Cell::get);
         let on_start: Option<fn(usize)> = use_reserved_nodes.then_some(|index| {
             with_reserved_node::<D, _>(index, |reserved| {
-                D::with_thread_node(|storage| drop(storage.replace(reserved.take())));
+                drop(D::thread_node_storage().replace(reserved.take()));
             });
         });
         let on_end = if use_reserved_nodes {
             |index| {
                 with_reserved_node::<D, _>(index, |reserved| {
-                    reserved.set(D::with_thread_node(|storage| storage.replace(None)));
+                    reserved.set(D::thread_node_storage().replace(None));
                 });
             }
         } else {

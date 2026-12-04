@@ -69,9 +69,9 @@
 //!         static STATE: DomainState<NoStdDomain> = unsafe { DomainState::new() };
 //!         &STATE
 //!     }
-//!     fn with_thread_node<F: FnOnce(&Self::NodeStorage) -> R, R>(f: F) -> R {
+//!     fn thread_node_storage() -> Self::NodeStorage {
 //!         static KEY: PthreadKey<NoStdDomain> = PthreadKey::new();
-//!         f(&KEY.create())
+//!         KEY.create()
 //!     }
 //! }
 //! fn register_domain_cleanup() {
@@ -99,6 +99,8 @@
 //!
 //! - `default-domain` *(enabled by default)*: provides a default domain parameter to [`AtomicArc`]
 //!   using standard thread-local storage.
+// TODO
+//! - `std`: implements [`DomainNodeStorage`](domain::DomainNodeStorage) for std thread-locals.
 //! - `membarrier`: enables `domain::Membarrier` synchronization, using process-wide memory barriers
 //!   (Linux, Android, FreeBSD, Windows and Apple platforms only; on ARM, only AArch64 with `rcpc`).
 //! - `pthread-domain`: enables the `pthread` module, a thread-local node storage for `no_std`
@@ -236,7 +238,7 @@
 #![no_std]
 extern crate alloc;
 #[cfg(any(
-    feature = "default-domain",
+    feature = "std",
     feature = "membarrier",
     feature = "thread-executor",
     feature = "tokio-executor",

@@ -10,7 +10,7 @@ use std::{
         },
         Arc, Barrier, RwLock, RwLockReadGuard,
     },
-    thread,
+    thread::{self, LocalKey},
 };
 
 use arc_swap::{ArcSwap, ArcSwapOption, Guard};
@@ -38,21 +38,19 @@ macro_rules! domain {
             const BORROW_SLOT_COUNT: usize = domain!(@slots $($slots)?);
             type Synchronization = $synchronization;
             type Reclamation = $reclamation;
-            type NodeStorage = Cell<Option<DomainNode<Self>>>;
+            type NodeStorage = &'static LocalKey<ManuallyDrop<Cell<Option<DomainNode<Self>>>>>;
             fn state() -> &'static DomainState<Self> {
                 // SAFETY: the domain's only state
                 static STATE: DomainState<$name> = unsafe { DomainState::new() };
                 &STATE
             }
             #[inline(always)]
-            fn with_thread_node<F: FnOnce(&Self::NodeStorage) -> R, R>(f: F) -> R {
+            fn thread_node_storage() -> Self::NodeStorage {
                 thread_local! {
                     static NODE: ManuallyDrop<Cell<Option<DomainNode<$name>>>> =
                         const { ManuallyDrop::new(Cell::new(None)) };
                 }
-                // TODO
-                // Wrapped in a `Cell`, which has no niche, see the niche issue of `LocalKey::with`
-                NODE.with(|node| Cell::new(f(node))).into_inner()
+                &NODE
             }
             fn on_node_acquired() {
                 thread_local! {
@@ -91,8 +89,8 @@ macro_rules! pthread_domain {
                 &STATE
             }
             #[inline(always)]
-            fn with_thread_node<F: FnOnce(&Self::NodeStorage) -> R, R>(f: F) -> R {
-                f(&$init)
+            fn thread_node_storage() -> Self::NodeStorage {
+                $init
             }
         }
     };
