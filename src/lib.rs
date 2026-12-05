@@ -105,7 +105,7 @@
 //! - `pthread-domain`: enables the `pthread` module, a thread-local node storage for `no_std`
 //!   environments using POSIX pthread thread-local storage (Unix only).
 //! - `serde`: enables `serde` support.
-//! - `triomphe`: enables [`triomphe::Arc`](https://docs.rs/triomphe/latest/triomphe/struct.Arc.html) support.
+//! - `triomphe`: enables [`triomphe::Arc`](https://docs.rs/triomphe/latest/triomphe/struct.Arc.html) and [`triomphe::ThinArc`](https://docs.rs/triomphe/latest/triomphe/struct.ThinArc.html) support.
 // TODO
 //! # Serialized writes
 //!

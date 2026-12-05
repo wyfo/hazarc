@@ -159,6 +159,26 @@ unsafe impl<T: Send + Sync> ArcPtr for triomphe::Arc<T> {
     }
 }
 
+// TODO
+// SAFETY: `ThinArc` pointers point to triomphe's `repr(C)` `ArcInner`, whose first field is an
+// `AtomicUsize` reference count, so they are aligned to at least `align_of::<usize>()`, i.e. 4 on
+// non-16-bit targets.
+#[cfg(all(feature = "triomphe", not(target_pointer_width = "16")))]
+unsafe impl<H: Send + Sync, T: Send + Sync> ArcPtr for triomphe::ThinArc<H, T> {
+    #[inline(always)]
+    unsafe fn from_ptr(ptr: *mut ()) -> Self {
+        unsafe { triomphe::ThinArc::from_raw(ptr.cast_const().cast()) }
+    }
+    #[inline(always)]
+    fn into_ptr(arc: Self) -> *mut () {
+        triomphe::ThinArc::into_raw(arc).cast_mut().cast()
+    }
+    #[inline(always)]
+    fn as_ptr(arc: &Self) -> *mut () {
+        triomphe::ThinArc::as_ptr(arc).cast_mut().cast()
+    }
+}
+
 /// An [`ArcPtr`] whose underlying pointer is never null.
 ///
 /// # Safety
@@ -173,6 +193,9 @@ unsafe impl<T: Send + Sync> NonNullArcPtr for StdArc<T> {}
 
 #[cfg(all(feature = "triomphe", not(target_pointer_width = "16")))]
 unsafe impl<T: Send + Sync> NonNullArcPtr for triomphe::Arc<T> {}
+
+#[cfg(all(feature = "triomphe", not(target_pointer_width = "16")))]
+unsafe impl<H: Send + Sync, T: Send + Sync> NonNullArcPtr for triomphe::ThinArc<H, T> {}
 
 // TODO
 /// A reference to an [`ArcPtr`].
