@@ -307,7 +307,7 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
             break borrow;
         };
         // If the generation overflows, the node must be released to avoid ABA
-        // (it can't be reacquired as long as it has ongoing swap's scans).
+        // (it can't be reacquired as long as a reclamation holds a `GenerationGuard` of it).
         // The release must happen after the last slot access, as it could be
         // reacquired by another concurrent load, but before the upgraded pointer
         // release, which could reenter `load`.
@@ -620,8 +620,8 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
         // A `move` closure capturing a reference to the helper: an owned helper (with its drop)
         // prevented the vectorization of the borrow test.
         let helper = &mut helper;
-        scan_domain::<D>(true, move |slot, mut slot_ptr, loading_addr| {
-            if loading_addr == self.addr() {
+        scan_domain::<D>(true, move |slot, mut slot_ptr, loading| {
+            if loading.map_or(false, |loading| loading == self.addr()) {
                 slot_ptr = self.help_loading_immediate(slot, slot_ptr, helper);
             }
             // TODO
