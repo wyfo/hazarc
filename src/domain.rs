@@ -108,7 +108,9 @@ use crate::{
     utils::{abort_before_overflow, defer, LoadAcquire, TaggedPtr, NULL},
 };
 
-const IN_USE: usize = 1;
+// TODO
+/// Flag of a node's `next` pointer: the node is acquired.
+const IN_USE: usize = 0b1;
 
 macro_rules! node_field {
     ($node:ident.$field:ident) => {
@@ -988,10 +990,18 @@ impl<D: Domain> DomainState<D> {
                 } else {
                     SeqCst
                 };
-                match node_ptr.compare_exchange(NULL.cast(), new_node.as_ptr(), success, Acquire) {
-                    Ok(_) => node = allocated_node.0.take(),
-                    Err(n) => node = unsafe { DomainNodeRef::new(n) },
-                }
+                // TODO
+                // The `IN_USE` flag of the previous node is kept, a failure on a flag change being
+                // retried.
+                let mut current = NULL.cast::<DomainNodeInner<D>>();
+                node = loop {
+                    let new = new_node.as_ptr().set_tag(current.tag());
+                    match node_ptr.compare_exchange(current, new, success, Acquire) {
+                        Ok(_) => break allocated_node.0.take(),
+                        Err(n) if n.without_flag(IN_USE).is_null() => current = n,
+                        Err(n) => break unsafe { DomainNodeRef::new(n.without_flag(IN_USE)) },
+                    }
+                };
             }
             debug_assert!(node.is_some());
             node
@@ -1034,8 +1044,9 @@ impl<D: Domain> DomainState<D> {
         }
         let mut head = unsafe { DomainNodeRef::<D>::new(self.head.swap(NULL.cast(), SeqCst)) };
         while let Some(node) = head {
+            let next = node_field!(node.next).load(Acquire).without_flag(IN_USE);
             #[allow(unused_unsafe)]
-            let next = unsafe { DomainNodeRef::new(node_field!(node.next).load(Acquire)) };
+            let next = unsafe { DomainNodeRef::new(next) };
             unsafe { node.deallocate() };
             head = next;
         }
@@ -1086,8 +1097,14 @@ impl<D: Domain> Iterator for Nodes<D> {
 }
 
 struct DomainNodeInner<D: Domain> {
+    // TODO
+    /// The next node of the list, flagged [`IN_USE`] while the node is acquired.
     next: AtomicPtr<DomainNodeInner<D>>,
-    in_use: AtomicUsize,
+    // TODO
+    /// The number of [`GenerationGuard`]s of the node, preventing its reacquiring after a
+    /// generation overflow.
+    #[cfg(any(not(target_pointer_width = "64"), hazarc_test_generation_wrap))]
+    generation_guards: AtomicUsize,
     atomic_arc_slot: AtomicUsize,
     /// Read on slot accesses and written on deallocation, so loom detects slot accesses that
     /// don't happen before the deallocation.
@@ -1206,7 +1223,8 @@ impl<D: Domain> DomainNodeRef<D> {
         unsafe {
             let ptr = node.as_ptr();
             addr_of_mut!((*ptr).next).write(AtomicPtr::new(NULL.cast()));
-            addr_of_mut!((*ptr).in_use).write(AtomicUsize::new(0));
+            #[cfg(any(not(target_pointer_width = "64"), hazarc_test_generation_wrap))]
+            addr_of_mut!((*ptr).generation_guards).write(AtomicUsize::new(0));
             addr_of_mut!((*ptr).atomic_arc_slot).write(AtomicUsize::new(0));
             addr_of_mut!((*ptr).retired_ring).write(AtomicPtr::new(NULL.cast()));
             addr_of_mut!((*ptr).alive).write(loom::cell::Cell::new(()));
@@ -1224,9 +1242,8 @@ impl<D: Domain> DomainNodeRef<D> {
     }
 
     unsafe fn deallocate(self) {
-        // load `self.in_use` to avoid data race
-        let in_use = node_field!(self.in_use).load(SeqCst);
-        debug_assert_eq!(in_use, 0);
+        // load `self.next` to avoid data race
+        debug_assert!(!node_field!(self.next).load(SeqCst).has_flag(IN_USE));
         debug_assert!(self.borrow_slots().all(|s| s.load(Relaxed).is_null()));
         debug_assert!(!self.has_retired());
         // TODO
@@ -1243,7 +1260,8 @@ impl<D: Domain> DomainNodeRef<D> {
         unsafe {
             let ptr = self.as_ptr();
             ptr::drop_in_place(addr_of_mut!((*ptr).next));
-            ptr::drop_in_place(addr_of_mut!((*ptr).in_use));
+            #[cfg(any(not(target_pointer_width = "64"), hazarc_test_generation_wrap))]
+            ptr::drop_in_place(addr_of_mut!((*ptr).generation_guards));
             ptr::drop_in_place(addr_of_mut!((*ptr).atomic_arc_slot));
             ptr::drop_in_place(addr_of_mut!((*ptr).retired_ring));
             for i in 0..=D::BORROW_SLOT_COUNT {
@@ -1262,25 +1280,56 @@ impl<D: Domain> DomainNodeRef<D> {
     }
 
     fn try_acquire(self) -> bool {
-        node_field!(self.in_use).load(Relaxed) == 0
-            && node_field!(self.in_use)
-                // Acquire load for `next_slot` synchronization
-                .compare_exchange(0, IN_USE, SeqCst, Relaxed)
-                .is_ok()
+        let next_ptr = node_field!(self.next);
+        let mut next = next_ptr.load(Relaxed);
+        loop {
+            if next.has_flag(IN_USE) {
+                return false;
+            }
+            // TODO
+            // Acquire for `next_slot` synchronization, and for the release of the previous owner,
+            // see below; a failure without the flag is a node appended after this one, retried.
+            match next_ptr.compare_exchange(next, next.with_flag(IN_USE), SeqCst, Relaxed) {
+                Ok(_) => break,
+                Err(current) => next = current,
+            }
+        }
+        // TODO
+        // After a generation overflow (the generation is not reset by a release, so only an
+        // overflowed node, or a new one, has a null generation), a reclamation holding a
+        // `GenerationGuard` of the node may still identify or help a `LOADING` value of the
+        // previous owner, which the new owner could write again for another load: the node is
+        // released again. The RMWs on `generation_guards` are totally ordered: either this one
+        // observes the guard, or the one of `GenerationGuard::new` reads this one, Release (the
+        // release of the previous owner happening before this acquiring), so the identification
+        // of the reclamation happens after the release; Acquire, so a guard dropped (Release)
+        // before this one happens before the use of the node (formally needed, as the model allows
+        // load buffering despite the control dependency).
+        #[cfg(any(not(target_pointer_width = "64"), hazarc_test_generation_wrap))]
+        if D::LOADING_GENERATION
+            && self.next_loading_generation().get() == 0
+            && node_field!(self.generation_guards)
+                .fetch_add(0, core::sync::atomic::Ordering::AcqRel)
+                != 0
+        {
+            // SAFETY: the node has been acquired above
+            unsafe { self.release() };
+            return false;
+        }
+        true
     }
 
     unsafe fn release(self) {
-        // Release store for `next_slot` synchronization + SeqCst for `deallocate` synchronization
-        node_field!(self.in_use).fetch_and(!IN_USE, SeqCst);
-    }
-
-    #[cfg(any(not(target_pointer_width = "64"), hazarc_test_generation_wrap))]
-    pub(crate) fn reclamation_guard(self) -> impl Drop {
-        let in_use = node_field!(self.in_use).fetch_add(1 << IN_USE, SeqCst);
-        abort_before_overflow!(in_use, "too many concurrent reclamations");
-        defer(move || {
-            node_field!(self.in_use).fetch_sub(1 << IN_USE, SeqCst);
-        })
+        let next_ptr = node_field!(self.next);
+        let mut next = next_ptr.load(Relaxed);
+        // TODO
+        // Release for `next_slot` synchronization, SeqCst for `deallocate` synchronization; a
+        // failure is a node appended after this one, retried (no `AtomicPtr::fetch_and` in 1.65).
+        while let Err(current) =
+            next_ptr.compare_exchange(next, next.without_flag(IN_USE), SeqCst, Relaxed)
+        {
+            next = current;
+        }
     }
 
     fn as_ptr(self) -> *mut DomainNodeInner<D> {
@@ -1299,7 +1348,7 @@ impl<D: Domain> DomainNodeRef<D> {
         };
         #[allow(unused_unsafe)]
         unsafe {
-            Self::new(node_field!(self.next).load(ordering))
+            Self::new(node_field!(self.next).load(ordering).without_flag(IN_USE))
         }
     }
 
@@ -1411,20 +1460,74 @@ impl<D: Domain> DomainNodeRef<D> {
 
 impl<D: Domain> fmt::Debug for DomainNodeRef<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let in_use = node_field!(self.in_use).load(Relaxed);
-        f.debug_struct("DomainNodeRef")
-            .field("domain", &core::any::type_name::<D>())
-            .field("in_use", &(in_use & IN_USE != 0))
-            .field("ongoing_reclamations", &(in_use >> IN_USE))
-            .field(
-                "borrow_slots",
-                &fmt::from_fn(|f| {
-                    let slots = self.borrow_slots().take(D::BORROW_SLOT_COUNT);
-                    f.debug_list().entries(slots).finish()
-                }),
-            )
-            .field("extra_slot", &self.extra_slot())
-            .finish_non_exhaustive()
+        let mut f = f.debug_struct("DomainNodeRef");
+        f.field("domain", &core::any::type_name::<D>()).field(
+            "in_use",
+            &node_field!(self.next).load(Relaxed).has_flag(IN_USE),
+        );
+        #[cfg(any(not(target_pointer_width = "64"), hazarc_test_generation_wrap))]
+        f.field(
+            "generation_guards",
+            &node_field!(self.generation_guards).load(Relaxed),
+        );
+        f.field(
+            "borrow_slots",
+            &fmt::from_fn(|f| {
+                let slots = self.borrow_slots().take(D::BORROW_SLOT_COUNT);
+                f.debug_list().entries(slots).finish()
+            }),
+        )
+        .field("extra_slot", &self.extra_slot())
+        .finish_non_exhaustive()
+    }
+}
+
+// TODO
+/// A guard preventing the reacquiring of a node after a generation overflow, held by a reclamation
+/// from before the identification of a pending load of the node until its help, as a slot could
+/// otherwise hold the same `LOADING` value for another load. A no-op without loading generations
+/// on 32-bit.
+pub(crate) struct GenerationGuard<D: Domain> {
+    #[cfg(any(not(target_pointer_width = "64"), hazarc_test_generation_wrap))]
+    node: DomainNodeRef<D>,
+    _domain: PhantomData<D>,
+}
+
+impl<D: Domain> GenerationGuard<D> {
+    // TODO
+    /// Creates a guard for the node.
+    ///
+    /// After a generation overflow, the node is released, and its reacquiring is refused while it
+    /// has a guard, see `DomainNodeRef::try_acquire`. The RMWs on `generation_guards` being
+    /// totally ordered, either the acquirer observes this one, or this one reads the acquirer's,
+    /// Acquire, so the following reads of the node happen after the release of its previous owner.
+    #[inline(always)]
+    pub(crate) fn new(node: DomainNodeRef<D>) -> Self {
+        #[cfg(any(not(target_pointer_width = "64"), hazarc_test_generation_wrap))]
+        if D::LOADING_GENERATION {
+            let guards = node_field!(node.generation_guards).fetch_add(1, Acquire);
+            abort_before_overflow!(guards, "too many concurrent reclamations");
+        }
+        let _ = node;
+        Self {
+            #[cfg(any(not(target_pointer_width = "64"), hazarc_test_generation_wrap))]
+            node,
+            _domain: PhantomData,
+        }
+    }
+}
+
+impl<D: Domain> Drop for GenerationGuard<D> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        #[cfg(any(not(target_pointer_width = "64"), hazarc_test_generation_wrap))]
+        if D::LOADING_GENERATION {
+            // TODO
+            // Release, so an acquirer reading no guard observes the help or invalidation CAS done
+            // with it.
+            let node = self.node;
+            node_field!(node.generation_guards).fetch_sub(1, Release);
+        }
     }
 }
 

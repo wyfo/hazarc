@@ -16,7 +16,10 @@ use crate::msrv::{prelude::*, StrictProvenance, VecExt};
 use crate::{
     arc::{ArcPtr, ArcPtrExt, DropVTable},
     atomic::{AtomicArcPtr, StableAtomicArcRef, INVALIDATED, LOADING},
-    domain::{private, Domain, DomainNodeRef, PrivateDomainExt, SlotRef, SEQ_CST_LOAD_IS_FREE},
+    domain::{
+        private, Domain, DomainNodeRef, GenerationGuard, PrivateDomainExt, SlotRef,
+        SEQ_CST_LOAD_IS_FREE,
+    },
     loom::sync::atomic::{
         fence, AtomicUsize, Ordering,
         Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
@@ -646,9 +649,10 @@ impl<D: Domain> Drop for AcquiredRing<D> {
 /// Scans all the domain's slots, synchronized with the concurrent loads (store-load ordering with
 /// the preceding swap, by a barrier or SeqCst slot loads) if `synchronize` is true.
 // TODO
-/// Each slot is visited with its loaded value and the address of the `AtomicArc` of its pending
-/// load, identified by [`loading_atomic_arc`], or 0: a pending load must be handled before testing
-/// the value in hand afterwards as a borrow, the identification possibly reloading it. 0 means no
+/// Each slot is visited with its loaded value and, in a node with a `LOADING` slot, a
+/// [`LoadingAddr`] of its pending load, identified by [`loading_atomic_arc`]: a pending load must
+/// be handled before testing the value in hand afterwards as a borrow, the identification possibly
+/// reloading it. No `LoadingAddr` means no
 /// pending load, an unidentified one, or no synchronization: pending loads are only identified by
 /// synchronized scans, and a slot becoming `LOADING` after the pre-pass is not identified either.
 ///
@@ -660,7 +664,7 @@ impl<D: Domain> Drop for AcquiredRing<D> {
 #[inline(always)]
 pub(crate) fn scan_domain<D: Domain>(
     synchronize: bool,
-    mut visitor: impl FnMut(SlotRef<D>, *mut (), usize) -> bool,
+    mut visitor: impl FnMut(SlotRef<D>, *mut (), Option<LoadingAddr<D>>) -> bool,
 ) -> bool {
     // TODO
     // With asymmetric barriers and immediate reclamation, the heavy barrier is executed after
@@ -683,10 +687,6 @@ pub(crate) fn scan_domain<D: Domain>(
         }
     }
     for node in D::state().nodes() {
-        #[cfg(any(not(target_pointer_width = "64"), hazarc_test_generation_wrap))]
-        // TODO
-        // Pending loads are only identified by a synchronized scan, see `loading_atomic_arc`
-        let _guard = synchronize.then(|| node.reclamation_guard());
         // TODO
         // With synchronization, i.e. `LOADING` handling, the slots of a node are ORed first, so a
         // node without used slot is skipped, and the `LOADING` handling is skipped in a node
@@ -715,13 +715,13 @@ pub(crate) fn scan_domain<D: Domain>(
                 // `LOADING` (`10`) and `OWNED` (`11`) are the only tags with this bit, as the
                 // pointers are aligned to 4.
                 for slot in node.borrow_slots() {
-                    visitor(slot, slot.load(ordering), 0);
+                    visitor(slot, slot.load(ordering), None);
                 }
             } else {
                 for slot in node.borrow_slots() {
                     let mut slot_ptr = slot.load(ordering);
-                    let loading_addr = loading_atomic_arc(node, slot, &mut slot_ptr, ordering);
-                    visitor(slot, slot_ptr, loading_addr);
+                    let loading = loading_atomic_arc(node, slot, &mut slot_ptr, ordering);
+                    visitor(slot, slot_ptr, loading);
                 }
             }
         } else {
@@ -730,7 +730,7 @@ pub(crate) fn scan_domain<D: Domain>(
             // synchronized by the final fence.
             let mut found = false;
             for slot in node.borrow_slots() {
-                found |= visitor(slot, slot.load(Relaxed), 0);
+                found |= visitor(slot, slot.load(Relaxed), None);
             }
             // TODO
             // Checked once per node, so the slot traversal is not interrupted (and can be
@@ -750,7 +750,33 @@ pub(crate) fn scan_domain<D: Domain>(
 }
 
 // TODO
-/// Returns the address of the `AtomicArc` of the pending load of the slot, or 0 if the slot is not
+/// The `AtomicArc` address of a pending load, identified by a synchronized scan, see
+/// [`loading_atomic_arc`], with the [`GenerationGuard`] of its node.
+pub(crate) struct LoadingAddr<D: Domain> {
+    addr: usize,
+    _guard: GenerationGuard<D>,
+}
+
+impl<D: Domain> LoadingAddr<D> {
+    #[inline(always)]
+    fn new(addr: usize, guard: GenerationGuard<D>) -> Self {
+        debug_assert_ne!(addr, 0);
+        Self {
+            addr,
+            _guard: guard,
+        }
+    }
+}
+
+impl<D: Domain> PartialEq<usize> for LoadingAddr<D> {
+    #[inline(always)]
+    fn eq(&self, other: &usize) -> bool {
+        self.addr == *other
+    }
+}
+
+// TODO
+/// Returns the [`LoadingAddr`] of the pending load of the slot, or `None` if the slot is not
 /// `LOADING`, or if a load without serialized writes cannot be identified anymore.
 ///
 /// Such a load is identified by the node's `atomic_arc_slot`, then the slot is reloaded
@@ -765,14 +791,31 @@ fn loading_atomic_arc<D: Domain>(
     slot: SlotRef<D>,
     slot_ptr: &mut *mut (),
     ordering: Ordering,
-) -> usize {
+) -> Option<LoadingAddr<D>> {
     if slot_ptr.tag() != LOADING {
-        return 0;
+        return None;
     }
+    let guard = GenerationGuard::new(node);
     if !D::LOADING_GENERATION {
-        return slot_ptr.unset_tag(LOADING).addr();
+        return Some(LoadingAddr::new(slot_ptr.unset_tag(LOADING).addr(), guard));
     }
     let relaxed = ordering == Relaxed;
+    // TODO
+    // The value loaded before the creation of the guard may come from a previous owner of the
+    // node, whose generation the current owner could write again for another load after an
+    // overflow: the slot is reloaded, and the identification only relies on the reloaded value,
+    // see `GenerationGuard::new`. If it changed, the pending load read first has completed, or a new
+    // one, missed by the first read, will observe the swap preceding the scan: no help needed.
+    #[cfg(any(not(target_pointer_width = "64"), hazarc_test_generation_wrap))]
+    {
+        let prev_slot_ptr = *slot_ptr;
+        // TODO
+        // Not part of the store-load ordering with loads, see the reload below.
+        *slot_ptr = slot.load(if relaxed { Relaxed } else { Acquire });
+        if *slot_ptr != prev_slot_ptr {
+            return None;
+        }
+    }
     // TODO
     // With Relaxed scan ordering, Acquire fence, so `atomic_arc_slot` stored before the
     // `LOADING` value (Release) is observed, as well as the loads of the `AtomicArc` preceding
@@ -790,19 +833,18 @@ fn loading_atomic_arc<D: Domain>(
     // Not part of the store-load ordering with loads, only Acquire to synchronize with
     // a borrow release, which the final Acquire fence does with relaxed scan ordering.
     *slot_ptr = slot.load(if relaxed { Relaxed } else { Acquire });
-    if *slot_ptr == prev_slot_ptr {
-        atomic_arc_slot
-    } else {
-        0
+    if *slot_ptr != prev_slot_ptr {
+        return None;
     }
+    Some(LoadingAddr::new(atomic_arc_slot, guard))
 }
 
 // TODO
 /// A pending load, identified by the reclamation scan, see [`loading_atomic_arc`].
 struct PendingLoad<D: Domain> {
     // TODO
-    /// The address of the loaded `AtomicArc`.
-    loading_addr: usize,
+    /// The address of the loaded `AtomicArc`, released with the pending load.
+    loading: LoadingAddr<D>,
     slot: SlotRef<D>,
     // TODO
     /// The `LOADING` value of the slot.
@@ -828,7 +870,7 @@ fn help_pending_loads<D: Domain>(
     mut help: impl FnMut(PendingLoad<D>) -> *mut (),
 ) {
     let pending_count = pending.len();
-    for load in pending.extract_if(.., |load| load.loading_addr == addr) {
+    for load in pending.extract_if(.., |load| load.loading == addr) {
         borrows.push(help(load));
     }
     if pending.len() != pending_count {
@@ -939,19 +981,17 @@ impl<D: Domain> RetiredList<D> {
         // `AtomicArc` are helped or invalidated.
         let mut borrows = AddrSet::new();
         let mut pending = Vec::new();
-        // TODO: with the 32-bit generation wrap, a slot may be reused by another load with the
-        // same `LOADING` value after its node visit
         // TODO
         // All the non-null values are pushed, as testing the tag of every slot is measurably
         // slower than a rare tagged value (`LOADING`, `OWNED`) in the borrows, which never matches
         // a retired pointer (neither null nor tagged).
-        scan_domain::<D>(synchronized, |slot, slot_ptr, loading_addr| {
+        scan_domain::<D>(synchronized, |slot, slot_ptr, loading| {
             // TODO
             // The pending load is recorded, to be helped or invalidated by `help_pending_loads`
             // before the retired Arcs of its `AtomicArc` are tested
-            if loading_addr != 0 {
+            if let Some(loading) = loading {
                 pending.push(PendingLoad {
-                    loading_addr,
+                    loading,
                     slot,
                     slot_ptr,
                 });
