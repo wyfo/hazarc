@@ -84,7 +84,7 @@ jobs:
           - name: aarch64
             args: >-
               --target aarch64-unknown-linux-gnu --
-              concurrent_loads:: borrow_happens_before_drop:: monotonic_loads:: seq_cst_ordering::
+              concurrent_loads:: protection_happens_before_drop:: monotonic_loads:: seq_cst_ordering::
               --skip _dm_ --skip _dim_
         seeds: ${{ fromJson(needs.compute-miri-seeds.outputs.seeds) }}
         preemption-rate: ${{ fromJson(inputs.miri-preemption-rates) }}

@@ -1,19 +1,19 @@
-//! Globally allocated helper for the `AtomicArc` algorithm.
+//! Globally allocated helper for the `Atomic` algorithm.
 //!
 //! A domain maintains a global state [`DomainState`], with a list of per-thread nodes. Each thread
 //! participating in the domain usually caches a node reference [`DomainNodeRef`] into a
 //! thread-local storage.
 //! The [`Domain`] trait gives an interface to access the domain's state and nodes.
+// TODO
+//! Each domain's node can protect [`Domain::PROTECTIONS_PER_NODE`] Arcs, which allows
+//! [`Atomic::load`](crate::Atomic::load) to return a guard without having to increment the Arc's
+//! reference count. Beyond it, `Atomic::load` falls back to cloning the Arc, so the number of
+//! guards is not limited.
 //!
-//! Each domain's node owns a number of borrow slots, which allows
-//! [`AtomicArc::load`](crate::AtomicArc::load) to "borrow" an Arc reference without having to
-//! increment its reference count. If all slots are in use, `AtomicArc::load` falls back to cloning
-//! the Arc, so it is not limited by the number of slots.
-//!
-//! Domains are isolated from each other, removing contention between `AtomicArc` using different
+//! Domains are isolated from each other, removing contention between `Atomic` using different
 //! domains.
 //!
-//! A `Domain` also specifies the parameters of the algorithm used by all the `AtomicArc`s in the
+//! A `Domain` also specifies the parameters of the algorithm used by all the `Atomic`s in the
 //! domain, allowing different algorithm variants to be used for different use cases.
 //!
 //! The name "domain" comes from hazard pointer's domain terminology from which it is inspired.
@@ -29,17 +29,18 @@
 //! use std::{
 //!     cell::Cell,
 //!     mem::{DropGuard, ManuallyDrop},
+//!     sync::Arc,
 //!     thread::LocalKey,
 //! };
 //!
 //! use hazarc::{
 //!     domain::{Domain, DomainExt, DomainNode, DomainState, Immediate, Sequential},
-//!     AtomicArc,
+//!     Atomic,
 //! };
 //!
 //! struct MyDomain;
 //! impl Domain for MyDomain {
-//!     const BORROW_SLOT_COUNT: usize = 8;
+//!     const PROTECTIONS_PER_NODE: usize = 8;
 //!     type Synchronization = Sequential;
 //!     type Reclamation = Immediate;
 //!     type NodeStorage = &'static LocalKey<ManuallyDrop<Cell<Option<DomainNode<Self>>>>>;
@@ -63,7 +64,7 @@
 //!     }
 //! }
 //!
-//! type MyAtomicArc<T> = AtomicArc<T, MyDomain>;
+//! type MyAtomic<T> = Atomic<Arc<T>, MyDomain>;
 //! ```
 //!
 //! # Static memory allocation
@@ -98,7 +99,7 @@ use crossbeam_utils::CachePadded;
 use crate::msrv::{prelude::*, OffsetFromUnsigned, OptionNonNullExt, StrictProvenance};
 use crate::{
     arc::ArcPtr,
-    atomic::AtomicArcPtr,
+    atomic::Atomic,
     loom::sync::atomic::{
         AtomicBool, AtomicPtr, AtomicUsize,
         Ordering::{Acquire, Relaxed, Release, SeqCst},
@@ -128,21 +129,24 @@ macro_rules! node_field_getter {
 }
 
 /// Accessors for the domain's state and thread-local node, and parameters of the
-/// `AtomicArc` algorithm.
+/// `Atomic` algorithm.
 ///
 /// [`DomainExt`] methods can be used to handle domain's node lifecycle, and reclaim the retired
 /// Arcs.
 ///
 /// See [`module`](self) documentation.
 pub trait Domain: Sized + Send + Sync + 'static {
-    /// Number of borrow slots of a thread-local node.
-    const BORROW_SLOT_COUNT: usize;
-    /// Synchronization of `AtomicArc` operations: [`Sequential`] for sequentially consistent
+    // TODO
+    /// Maximal number of Arcs protected at the same time by the guards of a node, i.e. loaded
+    /// without incrementing their reference count; beyond it, [`Atomic::load`](crate::Atomic::load)
+    /// clones the Arc.
+    const PROTECTIONS_PER_NODE: usize;
+    /// Synchronization of `Atomic` operations: [`Sequential`] for sequentially consistent
     /// operations, or an [`AsymmetricBarriers`] implementation.
     ///
     /// See crate [documentation](crate#synchronization-and-memory-ordering).
     type Synchronization: Synchronization;
-    /// Whether the reclamation of the Arcs swapped out of `AtomicArc` is [`Immediate`], or deferred
+    /// Whether the reclamation of the Arcs swapped out of `Atomic` is [`Immediate`], or deferred
     /// with a [`DeferredReclamation`] implementation.
     ///
     /// See crate [documentation](crate#reclamation).
@@ -249,7 +253,7 @@ pub trait DomainExt: Domain {
         unsafe { Self::acquired_thread_node().set_reclamation_state(state) };
     }
     // TODO
-    /// The Arc swapped out of an `AtomicArc` of the domain, see [`Reclamation::Swapped`].
+    /// The Arc swapped out of an `Atomic` of the domain, see [`Reclamation::Swapped`].
     type Swapped<A: ArcPtr>: Borrow<A>;
     // TODO
     /// See [`Reclamation::swap_result`].
@@ -259,7 +263,7 @@ pub trait DomainExt: Domain {
     /// See [`Reclamation::swap_result`].
     #[doc(hidden)]
     unsafe fn swap_result<A: ArcPtr>(
-        atomic_arc: &AtomicArcPtr<A, Self>,
+        atomic: &Atomic<A, Self>,
         prev_ptr: *mut (),
         new_ptr: *mut (),
     ) -> Self::Swapped<A>;
@@ -312,12 +316,12 @@ impl<D: Domain> DomainExt for D {
     type Swapped<A: ArcPtr> = <D::Reclamation as Reclamation>::Swapped<A, D>;
     #[inline(always)]
     unsafe fn swap_result<A: ArcPtr>(
-        atomic_arc: &AtomicArcPtr<A, Self>,
+        atomic: &Atomic<A, Self>,
         prev_ptr: *mut (),
         new_ptr: *mut (),
     ) -> Self::Swapped<A> {
         // SAFETY: same function contract
-        unsafe { D::Reclamation::swap_result(atomic_arc, prev_ptr, new_ptr) }
+        unsafe { D::Reclamation::swap_result(atomic, prev_ptr, new_ptr) }
     }
 }
 
@@ -373,7 +377,7 @@ pub(crate) trait PrivateDomainExt: Domain {
 impl<D: Domain> PrivateDomainExt for D {}
 
 // TODO
-/// The synchronization of `AtomicArc` operations: [`Sequential`], or an [`AsymmetricBarriers`]
+/// The synchronization of `Atomic` operations: [`Sequential`], or an [`AsymmetricBarriers`]
 /// implementation.
 ///
 /// See crate [documentation](crate#synchronization-and-memory-ordering).
@@ -383,7 +387,7 @@ impl Synchronization for Sequential {}
 
 impl<B: AsymmetricBarriers> Synchronization for B {}
 
-/// All [`AtomicArc`](crate::AtomicArc) operations are `SeqCst`.
+/// All [`Atomic`] operations are `SeqCst`.
 #[derive(Debug)]
 pub struct Sequential;
 
@@ -418,26 +422,26 @@ pub use crate::{
 };
 
 // TODO
-/// The reclamation of the Arcs swapped out of `AtomicArc`s: [`Immediate`], or a
+/// The reclamation of the Arcs swapped out of `Atomic`s: [`Immediate`], or a
 /// [`DeferredReclamation`] implementation.
 ///
 /// See crate [documentation](crate#reclamation).
 pub trait Reclamation: private::Reclamation {
     // TODO
-    /// The Arc swapped out of an `AtomicArc` by its writes, e.g. [`AtomicArcPtr::swap`]: the Arc
+    /// The Arc swapped out of an `Atomic` by its writes, e.g. [`Atomic::swap`]: the Arc
     /// itself with [`Immediate`], or a [`Swapped`] retiring it when dropped with a
     /// [`DeferredReclamation`].
     type Swapped<A: ArcPtr, D: Domain<Reclamation = Self>>: Borrow<A>;
     // TODO
-    /// Reclaims (with [`Immediate`]) the Arc swapped out of the `AtomicArc`, or wraps it into a
+    /// Reclaims (with [`Immediate`]) the Arc swapped out of the `Atomic`, or wraps it into a
     /// [`Swapped`] retiring it detached.
     ///
     /// # Safety
     ///
-    /// `prev_ptr` must have been swapped out of the `AtomicArc` for `new_ptr`.
+    /// `prev_ptr` must have been swapped out of the `Atomic` for `new_ptr`.
     #[doc(hidden)]
     unsafe fn swap_result<A: ArcPtr, D: Domain<Reclamation = Self>>(
-        atomic_arc: &AtomicArcPtr<A, D>,
+        atomic: &Atomic<A, D>,
         prev_ptr: *mut (),
         new_ptr: *mut (),
     ) -> Self::Swapped<A, D>;
@@ -447,12 +451,12 @@ impl<const SERIALIZED: bool> Reclamation for Immediate<SERIALIZED> {
     type Swapped<A: ArcPtr, D: Domain<Reclamation = Self>> = A;
     #[inline(always)]
     unsafe fn swap_result<A: ArcPtr, D: Domain<Reclamation = Self>>(
-        atomic_arc: &AtomicArcPtr<A, D>,
+        atomic: &Atomic<A, D>,
         prev_ptr: *mut (),
         new_ptr: *mut (),
     ) -> A {
         // SAFETY: same function contract
-        unsafe { atomic_arc.reclaim(prev_ptr, new_ptr) }
+        unsafe { atomic.reclaim(prev_ptr, new_ptr) }
     }
 }
 
@@ -460,27 +464,27 @@ impl<R: DeferredReclamation> Reclamation for R {
     type Swapped<A: ArcPtr, D: Domain<Reclamation = Self>> = Swapped<A, D>;
     #[inline(always)]
     unsafe fn swap_result<A: ArcPtr, D: Domain<Reclamation = Self>>(
-        atomic_arc: &AtomicArcPtr<A, D>,
+        atomic: &Atomic<A, D>,
         prev_ptr: *mut (),
         new_ptr: *mut (),
     ) -> Swapped<A, D> {
         // SAFETY: same function contract, with a deferred reclamation
-        unsafe { Swapped::new(atomic_arc, prev_ptr, new_ptr) }
+        unsafe { Swapped::new(atomic, prev_ptr, new_ptr) }
     }
 }
 
 /// The reclamation of a swapped-out Arc is immediate and wait-free.
 ///
-/// Arc's borrows are upgraded to an Arc clone by the reclamation, which costs an additional
-/// synchronization in the borrows' release.
+/// Arc's protections are upgraded to an Arc clone by the reclamation, which costs an additional
+/// synchronization in the protections' release.
 ///
 /// Each write scans the domain, so with [`AsymmetricBarriers`], it executes a heavy barrier, which
 /// slows down the whole program: this combination is a niche, for rare and controlled writes, where
 /// the previous Arc must be freed by the write itself (no retired Arc, no reclamation thread), or
 /// for non-`'static` Arcs; otherwise, prefer a [`DeferredReclamation`].
 // TODO
-/// `SERIALIZED` assumes that the writes of each `AtomicArc` of the domain are serialized — with a
-/// mutex, a MPSC task, etc. As each write helps the pending loads of its `AtomicArc`, serialized
+/// `SERIALIZED` assumes that the writes of each `Atomic` of the domain are serialized — with a
+/// mutex, a MPSC task, etc. As each write helps the pending loads of its `Atomic`, serialized
 /// writes save a small overhead in the non-critical path of reads, and a larger one in writes on
 /// 32-bit platforms. Concurrent writes are still safe with `SERIALIZED`, but can provoke
 /// non-monotonic reads, i.e. a subsequent load may observe an older value than a previous load.
@@ -490,10 +494,10 @@ impl<R: DeferredReclamation> Reclamation for R {
 pub struct Immediate<const SERIALIZED: bool = false>;
 
 /// The reclamation of a swapped-out Arc is deferred: it is retired, i.e. pushed to the domain's
-/// list, and reclaimed later by [`DomainExt::reclaim`], which fails as long as a borrow still
+/// list, and reclaimed later by [`DomainExt::reclaim`], which fails as long as a protection still
 /// exists.
 ///
-/// The borrows' release is cheaper than with [`Immediate`], but the stored Arcs must be
+/// The protections' release is cheaper than with [`Immediate`], but the stored Arcs must be
 /// `'static`, see [`Reclaimable`].
 ///
 /// An instance is stored in the domain's state ([`NEW`](Self::NEW)), and notified of the retired
@@ -503,8 +507,8 @@ pub trait DeferredReclamation: Sized + Send + Sync + 'static {
     /// The instance stored in the domain's list.
     const NEW: Self;
     // TODO
-    /// Whether the [`swap_static`](crate::atomic::AtomicArcPtr::swap_static) and
-    /// [`compare_exchange_static`](crate::atomic::AtomicArcPtr::compare_exchange_static) writes
+    /// Whether the [`swap_static`](crate::atomic::Atomic::swap_static) and
+    /// [`compare_exchange_static`](crate::atomic::Atomic::compare_exchange_static) writes
     /// keep the reads monotonic, `true` by default. Without them, i.e. with only detached writes,
     /// `false` saves a small overhead in the non-critical path of reads, and a larger one on 32-bit
     /// platforms. `*_static` writes are still safe with `false`, but can provoke non-monotonic
@@ -534,11 +538,11 @@ pub trait DeferredReclamation: Sized + Send + Sync + 'static {
     }
 }
 
-/// Arcs supported by the reclamation `R`, and thus storable in `AtomicArc` in a domain using `R`.
+/// Arcs supported by the reclamation `R`, and thus storable in `Atomic` in a domain using `R`.
 ///
 /// Only a [`DeferredReclamation`] implies a `'static` constraint, as the Arc must be retired if it
-/// is still borrowed after a swap.
-// Only required by `AtomicArc::new`/`none`, as `AtomicArc` is invariant in its Arc.
+/// is still protected after a swap.
+// Only required by `Atomic::new`/`none`, as `Atomic` is invariant in its Arc.
 pub trait Reclaimable<R: Reclamation>: ArcPtr {}
 
 impl<A: ArcPtr, const SERIALIZED: bool> Reclaimable<Immediate<SERIALIZED>> for A {}
@@ -554,7 +558,7 @@ pub(crate) mod private {
     pub trait Reclamation: Sized + Send + Sync + 'static {
         const DEFERRED: bool;
         // TODO
-        /// Whether the `LOADING` payload of a pending load is a generation, or the `AtomicArc`
+        /// Whether the `LOADING` payload of a pending load is a generation, or the `Atomic`
         /// address if the writes are serialized, see `Immediate`, or if the `*_static` writes may
         /// be non-monotonic, see `DeferredReclamation::MONOTONIC_STATIC_WRITES`.
         const LOADING_GENERATION: bool;
@@ -575,7 +579,7 @@ pub(crate) mod private {
         const DEFERRED: bool = true;
         // TODO
         // A reclamation may help the pending loads concurrently with the writes, see
-        // `AtomicArcPtr::swap_static`; detached reclamations only invalidate them.
+        // `Atomic::swap_static`; detached reclamations only invalidate them.
         const LOADING_GENERATION: bool = R::MONOTONIC_STATIC_WRITES;
         const NEW: Self = R::NEW;
         type NodeState = R::NodeState;
@@ -833,7 +837,7 @@ pub struct DomainState<D: Domain> {
     link: DomainStateLink,
     head: AtomicPtr<DomainNodeInner<D>>,
     // TODO
-    /// Number of ongoing synchronized reclamations, which may upgrade borrows; only used with
+    /// Number of ongoing synchronized reclamations, which may upgrade protections; only used with
     /// asymmetric barriers and immediate reclamation.
     ongoing_reclamations: AtomicUsize,
     // TODO
@@ -982,8 +986,8 @@ impl<D: Domain> DomainState<D> {
                     (allocated_node.0).get_or_insert_with(|| DomainNodeRef::<D>::allocate());
                 // TODO
                 // SeqCst, so a reclamation traversing the list (with SeqCst loads, or after a
-                // SeqCst fence) cannot miss a node, before a borrow stored in it, while the load of
-                // the borrow misses the swap preceding the reclamation; with asymmetric barriers,
+                // SeqCst fence) cannot miss a node, before a protection stored in it, while the load of
+                // the protection misses the swap preceding the reclamation; with asymmetric barriers,
                 // the light and heavy barriers ensure it.
                 let success = if D::ASYMMETRIC_BARRIERS {
                     Release
@@ -1036,7 +1040,7 @@ impl<D: Domain> DomainState<D> {
     /// All list's nodes must have been released, and no reclamation must be ongoing.
     unsafe fn deallocate(&self) {
         // TODO
-        // All the nodes being released, the retired Arcs are no longer borrowed. A retire by their
+        // All the nodes being released, the retired Arcs are no longer protected. A retire by their
         // drops acquires a node for the current thread, released before the deallocation.
         if D::DEFERRED {
             while self.reclaim().reclaimed > 0 {}
@@ -1105,15 +1109,15 @@ struct DomainNodeInner<D: Domain> {
     /// generation overflow.
     #[cfg(any(not(target_pointer_width = "64"), hazarc_test_generation_wrap))]
     generation_guards: AtomicUsize,
-    atomic_arc_slot: AtomicUsize,
+    atomic_addr_slot: AtomicUsize,
     /// Read on slot accesses and written on deallocation, so loom detects slot accesses that
     /// don't happen before the deallocation.
     #[cfg(loom)]
     alive: loom::cell::Cell<()>,
     // Next `LOADING` generation (ABA counter)
     next_loading_generation: Cell<usize>,
-    // Wrapping around BORROW_SLOT_COUNT
-    next_borrow_slot_idx: Cell<usize>,
+    // Wrapping around PROTECTIONS_PER_NODE
+    next_slot_idx: Cell<usize>,
     // TODO
     /// The state of the reclamation for the owner, reset at each acquisition, see
     /// [`DeferredReclamation::NodeState`].
@@ -1122,7 +1126,7 @@ struct DomainNodeInner<D: Domain> {
     /// Ring of the Arcs retired by the owner, with a deferred reclamation, flagged with
     /// [`ACQUIRED`] by a reclamation, or [`NON_EMPTY`], see [`RetiredRing`].
     retired_ring: AtomicPtr<RetiredRingHeader>,
-    // borrow slots + extra slot are stored at the end of DomainNodeInner
+    // slots + extra slot are stored at the end of DomainNodeInner
 }
 
 /// A static reference to a domain's node.
@@ -1184,7 +1188,7 @@ impl<D: Domain> DomainNodeRef<D> {
     /// Returns the node allocation layout, and the offset of its slots.
     #[inline(always)]
     fn layout() -> (Layout, usize) {
-        let slot_words = (D::BORROW_SLOT_COUNT + 1) * Self::SLOT_WORDS;
+        let slot_words = (D::PROTECTIONS_PER_NODE + 1) * Self::SLOT_WORDS;
         let (layout, slots_offset) = Layout::new::<DomainNodeInner<D>>()
             .extend(Layout::array::<AtomicPtr<()>>(slot_words).unwrap())
             .unwrap();
@@ -1197,7 +1201,7 @@ impl<D: Domain> DomainNodeRef<D> {
 
     #[inline(always)]
     fn slot(self, idx: usize) -> SlotRef<D> {
-        debug_assert!(idx <= D::BORROW_SLOT_COUNT);
+        debug_assert!(idx <= D::PROTECTIONS_PER_NODE);
         #[cfg(loom)]
         node_field!(self.alive).get();
         let (_, slots_offset) = Self::layout();
@@ -1225,10 +1229,10 @@ impl<D: Domain> DomainNodeRef<D> {
             addr_of_mut!((*ptr).next).write(AtomicPtr::new(NULL.cast()));
             #[cfg(any(not(target_pointer_width = "64"), hazarc_test_generation_wrap))]
             addr_of_mut!((*ptr).generation_guards).write(AtomicUsize::new(0));
-            addr_of_mut!((*ptr).atomic_arc_slot).write(AtomicUsize::new(0));
+            addr_of_mut!((*ptr).atomic_addr_slot).write(AtomicUsize::new(0));
             addr_of_mut!((*ptr).retired_ring).write(AtomicPtr::new(NULL.cast()));
             addr_of_mut!((*ptr).alive).write(loom::cell::Cell::new(()));
-            for i in 0..=D::BORROW_SLOT_COUNT {
+            for i in 0..=D::PROTECTIONS_PER_NODE {
                 let slot = node.slot(i).ptr.as_ptr();
                 slot.write(AtomicPtr::new(NULL));
                 if D::RELEASING_FLAG {
@@ -1244,7 +1248,7 @@ impl<D: Domain> DomainNodeRef<D> {
     unsafe fn deallocate(self) {
         // load `self.next` to avoid data race
         debug_assert!(!node_field!(self.next).load(SeqCst).has_flag(IN_USE));
-        debug_assert!(self.borrow_slots().all(|s| s.load(Relaxed).is_null()));
+        debug_assert!(self.slots().all(|s| s.load(Relaxed).is_null()));
         debug_assert!(!self.has_retired());
         // TODO
         // A ring acquired by a reclamation, released or not, is still the node's one
@@ -1262,9 +1266,9 @@ impl<D: Domain> DomainNodeRef<D> {
             ptr::drop_in_place(addr_of_mut!((*ptr).next));
             #[cfg(any(not(target_pointer_width = "64"), hazarc_test_generation_wrap))]
             ptr::drop_in_place(addr_of_mut!((*ptr).generation_guards));
-            ptr::drop_in_place(addr_of_mut!((*ptr).atomic_arc_slot));
+            ptr::drop_in_place(addr_of_mut!((*ptr).atomic_addr_slot));
             ptr::drop_in_place(addr_of_mut!((*ptr).retired_ring));
-            for i in 0..=D::BORROW_SLOT_COUNT {
+            for i in 0..=D::PROTECTIONS_PER_NODE {
                 let slot = self.slot(i).ptr.as_ptr();
                 ptr::drop_in_place(slot);
                 if D::RELEASING_FLAG {
@@ -1352,43 +1356,43 @@ impl<D: Domain> DomainNodeRef<D> {
         }
     }
 
-    /// Returns the borrow slots, followed by the extra slot.
+    /// Returns the slots, followed by the extra slot.
     #[inline(always)]
-    pub(crate) fn borrow_slots(self) -> impl Iterator<Item = SlotRef<D>> + Clone {
-        (0..=D::BORROW_SLOT_COUNT).map(move |idx| self.slot(idx))
+    pub(crate) fn slots(self) -> impl Iterator<Item = SlotRef<D>> + Clone {
+        (0..=D::PROTECTIONS_PER_NODE).map(move |idx| self.slot(idx))
     }
 
-    /// Returns the next borrow slot in round-robin order, never the extra slot.
+    /// Returns the next slot in round-robin order, never the extra slot.
     #[inline(always)]
-    pub(crate) fn next_borrow_slot(self) -> SlotRef<D> {
-        assert!(D::BORROW_SLOT_COUNT > 0, "no borrow slot");
-        let slot_idx = match D::BORROW_SLOT_COUNT {
+    pub(crate) fn next_slot(self) -> SlotRef<D> {
+        assert!(D::PROTECTIONS_PER_NODE > 0, "no protection per node");
+        let slot_idx = match D::PROTECTIONS_PER_NODE {
             1 => 0,
-            _ => node_field!(self.next_borrow_slot_idx).get(),
+            _ => node_field!(self.next_slot_idx).get(),
         };
-        // SAFETY: the index is always wrapped around `BORROW_SLOT_COUNT`
+        // SAFETY: the index is always wrapped around `PROTECTIONS_PER_NODE`
         // It lets the compiler know that the slot is not the extra slot.
-        unsafe { hint::assert_unchecked(slot_idx < D::BORROW_SLOT_COUNT) };
+        unsafe { hint::assert_unchecked(slot_idx < D::PROTECTIONS_PER_NODE) };
         self.slot(slot_idx)
     }
 
-    /// Sets the next borrow slot in round-robin order after the given one.
+    /// Sets the next slot in round-robin order after the given one.
     ///
     /// # Safety
     ///
-    /// `slot` must be one of the node's borrow slots, but not the extra slot.
+    /// `slot` must be one of the node's slots, but not the extra slot.
     #[inline(always)]
-    pub(crate) unsafe fn set_next_borrow_slot_after(self, slot: SlotRef<D>) {
+    pub(crate) unsafe fn set_next_slot_after(self, slot: SlotRef<D>) {
         // SAFETY: same function contract
         let slot_words =
             unsafe { (slot.ptr.as_ptr()).offset_from_unsigned(self.slot(0).ptr.as_ptr()) };
         let slot_idx = slot_words / Self::SLOT_WORDS;
         // SAFETY: same function contract
-        unsafe { hint::assert_unchecked(slot_idx < D::BORROW_SLOT_COUNT) };
-        if D::BORROW_SLOT_COUNT > 1 {
-            node_field!(self.next_borrow_slot_idx).set(if D::BORROW_SLOT_COUNT.is_power_of_two() {
-                (slot_idx + 1) % D::BORROW_SLOT_COUNT
-            } else if slot_idx + 1 == D::BORROW_SLOT_COUNT {
+        unsafe { hint::assert_unchecked(slot_idx < D::PROTECTIONS_PER_NODE) };
+        if D::PROTECTIONS_PER_NODE > 1 {
+            node_field!(self.next_slot_idx).set(if D::PROTECTIONS_PER_NODE.is_power_of_two() {
+                (slot_idx + 1) % D::PROTECTIONS_PER_NODE
+            } else if slot_idx + 1 == D::PROTECTIONS_PER_NODE {
                 0
             } else {
                 slot_idx + 1
@@ -1396,10 +1400,10 @@ impl<D: Domain> DomainNodeRef<D> {
         }
     }
 
-    /// Returns the extra slot, following the borrow slots.
+    /// Returns the extra slot, following the slots.
     #[inline(always)]
     pub(crate) fn extra_slot(self) -> SlotRef<D> {
-        self.slot(D::BORROW_SLOT_COUNT)
+        self.slot(D::PROTECTIONS_PER_NODE)
     }
 
     /// Returns whether the given slot is the extra slot.
@@ -1408,7 +1412,7 @@ impl<D: Domain> DomainNodeRef<D> {
         slot.ptr == self.extra_slot().ptr
     }
 
-    node_field_getter!(atomic_arc_slot: AtomicUsize);
+    node_field_getter!(atomic_addr_slot: AtomicUsize);
     node_field_getter!(next_loading_generation: Cell<usize>);
     node_field_getter!(retired_ring: AtomicPtr<RetiredRingHeader>);
 
@@ -1471,9 +1475,9 @@ impl<D: Domain> fmt::Debug for DomainNodeRef<D> {
             &node_field!(self.generation_guards).load(Relaxed),
         );
         f.field(
-            "borrow_slots",
+            "slots",
             &fmt::from_fn(|f| {
-                let slots = self.borrow_slots().take(D::BORROW_SLOT_COUNT);
+                let slots = self.slots().take(D::PROTECTIONS_PER_NODE);
                 f.debug_list().entries(slots).finish()
             }),
         )
@@ -1532,7 +1536,7 @@ impl<D: Domain> Drop for GenerationGuard<D> {
 }
 
 // TODO
-/// A reference to a borrow slot, dereferencing to its tagged pointer.
+/// A reference to a slot, dereferencing to its tagged pointer.
 ///
 /// With asymmetric barriers and immediate reclamation, each slot is followed by its releasing
 /// flag, see [`releasing`](Self::releasing).
@@ -1586,7 +1590,7 @@ impl<D: Domain> fmt::Debug for SlotRef<D> {
 pub(crate) const SEQ_CST_LOAD_IS_FREE: bool =
     cfg!(any(target_arch = "x86", target_arch = "x86_64"));
 
-/// Default domain with 32 borrow slots, [`Membarrier`]
+/// Default domain with 32 protections per node, [`Membarrier`]
 /// synchronization and [`ThresholdReclamation`]: the retired Arcs are reclaimed in the retiring
 /// thread, or by an executor, see
 /// [`DelegatedReclamation::set_executor`].
@@ -1596,7 +1600,7 @@ pub struct DefaultDomain;
 
 #[cfg(feature = "default-domain")]
 impl Domain for DefaultDomain {
-    const BORROW_SLOT_COUNT: usize = 32;
+    const PROTECTIONS_PER_NODE: usize = 32;
     type Synchronization = Membarrier;
     type Reclamation = ThresholdReclamation;
     #[cfg(not(loom))]
@@ -1651,7 +1655,7 @@ impl Domain for DefaultDomain {
 }
 
 // TODO
-/// Declares a test domain `$name`, with 2 borrow slots, `Sequential` synchronization, immediate
+/// Declares a test domain `$name`, with 2 slots, `Sequential` synchronization, immediate
 /// reclamation, and a thread-local node in a `thread_local!` with a destructor.
 #[cfg(all(test, feature = "std", not(loom)))]
 macro_rules! test_domain {
@@ -1663,7 +1667,7 @@ macro_rules! test_domain {
 
             use crate::domain::*;
             impl Domain for $name {
-                const BORROW_SLOT_COUNT: usize = 2;
+                const PROTECTIONS_PER_NODE: usize = 2;
                 type Synchronization = Sequential;
                 type Reclamation = Immediate;
                 type NodeStorage =

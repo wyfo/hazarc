@@ -27,21 +27,22 @@ use crate::{
 };
 
 // Slot tags, see `TaggedPtr`.
-/// A borrowed (validated or not) Arc pointer.
+/// A protected (validated or not) Arc pointer.
 #[allow(dead_code)]
-pub(crate) const BORROWED: usize = 0b00;
-/// The ownership of a borrowed pointer has been transferred by a reclamation, with its
-/// [`DropVTable`].
-pub(crate) const UPGRADED: usize = 0b01;
+pub(crate) const PROTECTED: usize = 0b00;
 // TODO
-/// A slow-path load is pending, with the loaded `AtomicArc` address with serialized writes (see
-/// [`Immediate`]), or a generation otherwise.
-pub(crate) const LOADING: usize = 0b10;
+/// A slow-path load is pending, the payload being a generation identifying the loaded `Atomic`
+/// through the node's `atomic_addr_slot`, or directly the `Atomic` address with serialized writes
+/// (see [`Immediate`]).
+pub(crate) const LOADING: usize = 0b01;
+/// The ownership of a protected pointer has been transferred by a reclamation, with its
+/// [`DropVTable`].
+pub(crate) const UPGRADED: usize = 0b10;
 // TODO
 /// Value of a `LOADING` slot invalidated by the reclamation of a detached Arc (deferred
-/// reclamation only), see `load_slow`: the `OWNED` tag without pointer, as `NULL` may be the
-/// pointer of a helper.
-pub(crate) const INVALIDATED: *mut () = 0b11 as *mut ();
+/// reclamation only), see `load_slow`: the `UPGRADED` tag without vtable, as `NULL` may be the
+/// pointer of a helper; never ambiguous, as upgrades only happen with immediate reclamation.
+pub(crate) const INVALIDATED: *mut () = 0b10 as *mut ();
 /// An owned Arc pointer provided by a reclamation helping a concurrent load (immediate reclamation
 /// only).
 pub(crate) const OWNED: usize = 0b11;
@@ -49,7 +50,11 @@ pub(crate) const OWNED: usize = 0b11;
 /// An atomic storage for generic Arc-like pointers.
 ///
 /// See [crate] documentation.
-pub struct AtomicArcPtr<A: ArcPtr, D: Domain> {
+pub struct Atomic<
+    A: ArcPtr,
+    #[cfg(not(feature = "default-domain"))] D: Domain,
+    #[cfg(feature = "default-domain")] D: Domain = crate::DefaultDomain,
+> {
     ptr: AtomicPtr<()>,
     /// Invariant: covariance would allow storing an Arc with a shorter lifetime,
     /// and contravariance loading it with a longer one.
@@ -57,13 +62,13 @@ pub struct AtomicArcPtr<A: ArcPtr, D: Domain> {
     _domain: PhantomData<D>,
 }
 
-// SAFETY: reclamations transfer Arcs to readers of other threads (helping, borrow upgrade), so
+// SAFETY: reclamations transfer Arcs to readers of other threads (helping, protection upgrade), so
 // the Arc must be both `Send` and `Sync`, as for std `Arc`.
-unsafe impl<A: ArcPtr, D: Domain> Send for AtomicArcPtr<A, D> {}
+unsafe impl<A: ArcPtr, D: Domain> Send for Atomic<A, D> {}
 // SAFETY: see above
-unsafe impl<A: ArcPtr, D: Domain> Sync for AtomicArcPtr<A, D> {}
+unsafe impl<A: ArcPtr, D: Domain> Sync for Atomic<A, D> {}
 
-impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
+impl<A: ArcPtr, D: Domain> Atomic<A, D> {
     /// Constructs a new Arc atomic storage.
     #[inline]
     pub fn new(arc: A) -> Self
@@ -81,7 +86,7 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
     }
 
     // TODO
-    /// Returns the address identifying the `AtomicArc` in `LOADING` slots.
+    /// Returns the address identifying the `Atomic` in `LOADING` slots.
     #[inline(always)]
     pub(crate) fn addr(&self) -> usize {
         ptr::from_ref(&self.ptr).addr()
@@ -92,15 +97,15 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
     /// returned without revalidation.
     const LOAD_ORDERING: Ordering = if A::NULLABLE { SeqCst } else { Relaxed };
 
-    /// Loads a borrowed Arc.
+    /// Loads a protected Arc.
     #[inline]
-    pub fn load(&self) -> ArcPtrBorrow<A, D> {
+    pub fn load(&self) -> Guard<A, D> {
         let ptr = self.ptr.load(Self::LOAD_ORDERING);
         self.load_impl::<false>(ptr, None)
     }
 
     // TODO
-    /// Loads a borrowed Arc with a node acquired for the call, and released after it, instead of
+    /// Loads a protected Arc with a node acquired for the call, and released after it, instead of
     /// the thread-local node, so it can be called while another load of the current thread is
     /// interrupted, e.g. in a signal handler.
     ///
@@ -108,7 +113,7 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
     /// [`DomainExt::preallocate_nodes`].
     ///
     /// [`DomainExt::preallocate_nodes`]: crate::domain::DomainExt::preallocate_nodes
-    pub fn load_reentrant(&self) -> ArcPtrBorrow<A, D> {
+    pub fn load_reentrant(&self) -> Guard<A, D> {
         // Released after the load, the guard keeping its slot
         let node = D::acquire_node();
         self.load_impl::<false>(self.ptr.load(Self::LOAD_ORDERING), Some(node.node_ref()))
@@ -119,9 +124,9 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
         &self,
         ptr: *mut (),
         node: Option<DomainNodeRef<D>>,
-    ) -> ArcPtrBorrow<A, D> {
+    ) -> Guard<A, D> {
         if A::NULLABLE && ptr.is_null() {
-            return ArcPtrBorrow::new(NULL, None);
+            return Guard::new(NULL, None);
         }
         debug_assert!(!ptr.is_null());
         debug_assert_eq!(ptr.tag(), 0, "`ArcPtr` pointers must be aligned to 4");
@@ -134,7 +139,7 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
     }
 
     #[cold]
-    fn load_acquire_node<const INTO_OWNED: bool>(&self, ptr: *mut ()) -> ArcPtrBorrow<A, D> {
+    fn load_acquire_node<const INTO_OWNED: bool>(&self, ptr: *mut ()) -> Guard<A, D> {
         self.load_with_node::<INTO_OWNED>(ptr, D::acquired_thread_node())
     }
 
@@ -143,13 +148,13 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
         &self,
         ptr: *mut (),
         node: DomainNodeRef<D>,
-    ) -> ArcPtrBorrow<A, D> {
-        if INTO_OWNED || D::BORROW_SLOT_COUNT == 0 {
+    ) -> Guard<A, D> {
+        if INTO_OWNED || D::PROTECTIONS_PER_NODE == 0 {
             return self.load_with_slot(ptr, node, node.extra_slot());
         }
-        let slot = node.next_borrow_slot();
+        let slot = node.next_slot();
         // A free slot may have been released by a guard dropped in another thread. Acquire, so the
-        // use of the released borrow happens before the (Release) store of the new one.
+        // use of the released protection happens before the (Release) store of the new one.
         // With asymmetric barriers, it also orders the reset of the releasing flag after its set.
         if !slot.load(Acquire).is_null() {
             return self.load_find_available_slot(ptr, node);
@@ -163,15 +168,15 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
         ptr: *mut (),
         node: DomainNodeRef<D>,
         slot: SlotRef<D>,
-    ) -> ArcPtrBorrow<A, D> {
-        // Reset the releasing flag of the previous borrow. It can't be reset in ArcBorrow drop,
+    ) -> Guard<A, D> {
+        // Reset the releasing flag of the previous protection. It can't be reset in Guard drop,
         // because it can happen in another thread.
         if D::RELEASING_FLAG {
             slot.releasing().store(false, Relaxed);
         }
         let ptr_checked = if D::ASYMMETRIC_BARRIERS {
-            // Release, so a reclamation reading this borrow is synchronized with the release of the
-            // previous one in `ArcPtrBorrow::drop` (a plain store is not part of its release
+            // Release, so a reclamation reading this protection is synchronized with the release of the
+            // previous one in `Guard::drop` (a plain store is not part of its release
             // sequence), and observes the reset releasing flag.
             slot.store(ptr, Release);
             D::light_barrier();
@@ -185,26 +190,26 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
         if ptr != ptr_checked {
             return self.load_slow(ptr, node, slot);
         }
-        let borrow = ArcPtrBorrow::<A, D>::new(ptr_checked, Some(slot));
+        let guard = Guard::<A, D>::new(ptr_checked, Some(slot));
         if node.is_extra_slot(slot) {
-            return borrow.clone().into();
+            return guard.clone().into();
         }
-        // SAFETY: `slot` is one of the node's borrow slots, but not the extra slot
-        unsafe { node.set_next_borrow_slot_after(slot) };
-        borrow
+        // SAFETY: `slot` is one of the node's slots, but not the extra slot
+        unsafe { node.set_next_slot_after(slot) };
+        guard
     }
 
     #[cold]
-    fn load_find_available_slot(&self, ptr: *mut (), node: DomainNodeRef<D>) -> ArcPtrBorrow<A, D> {
-        let slot = (node.borrow_slots().take(D::BORROW_SLOT_COUNT))
+    fn load_find_available_slot(&self, ptr: *mut (), node: DomainNodeRef<D>) -> Guard<A, D> {
+        let slot = (node.slots().take(D::PROTECTIONS_PER_NODE))
             // Acquire, see `load_impl`
             .find(|slot| slot.load(Acquire).is_null())
             .unwrap_or_else(|| {
                 #[cfg(feature = "tracing")]
                 tracing::trace!(
                     domain = core::any::type_name::<D>(),
-                    slots = D::BORROW_SLOT_COUNT,
-                    "no borrow slot available, the loaded Arc is must be cloned"
+                    slots = D::PROTECTIONS_PER_NODE,
+                    "no slot available, the loaded Arc is must be cloned"
                 );
                 node.extra_slot()
             });
@@ -212,16 +217,11 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
     }
 
     #[cold]
-    fn load_slow(
-        &self,
-        ptr: *mut (),
-        node: DomainNodeRef<D>,
-        slot: SlotRef<D>,
-    ) -> ArcPtrBorrow<A, D> {
+    fn load_slow(&self, ptr: *mut (), node: DomainNodeRef<D>, slot: SlotRef<D>) -> Guard<A, D> {
         let loading_ptr = if D::LOADING_GENERATION {
             // Release store, so the slot load following the acquire load in
-            // `is_same_atomic_arc` cannot be stale.
-            node.atomic_arc_slot().store(self.addr(), Release);
+            // `is_same_atomic_addr` cannot be stale.
+            node.atomic_addr_slot().store(self.addr(), Release);
             let generation = node.next_loading_generation().get();
             // TODO
             // Steps by 4, keeping the tag bits free
@@ -232,11 +232,11 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
         } else {
             ptr::without_provenance_mut::<()>(self.addr()).set_tag(LOADING)
         };
-        // An outdated borrow may have been upgraded, but the Arc could have been released and its
+        // An outdated protection may have been upgraded, but the Arc could have been released and its
         // address reused in between. In that case, the upgrade must be dropped with the provided
         // vtable.
         let mut outdated_or_upgraded = ptr;
-        let borrow = loop {
+        let guard = loop {
             // With deferred reclamation, the slot is not upgraded concurrently and can be
             // overwritten (also after an invalidation, which only happens with it).
             let mut write_loading = |order| match D::DEFERRED {
@@ -246,8 +246,8 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
             let ptr_checked = if D::ASYMMETRIC_BARRIERS {
                 // TODO
                 // With a loading generation, Release so a scan reading LOADING observes the
-                // previous `atomic_arc_slot` store. Deferred reclamation uses a store, which must
-                // be Release so the previous borrows on the slot still happen before this borrow;
+                // previous `atomic_addr_slot` store. Deferred reclamation uses a store, which must
+                // be Release so the previous protections on the slot still happen before this protection;
                 // on the other hand, a swap of the slot extends the release sequence of the slot.
                 let release = D::LOADING_GENERATION || D::DEFERRED;
                 write_loading(if release { Release } else { Relaxed });
@@ -259,12 +259,12 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
             };
             // Success is Relaxed, as the RMW already extends the release sequence of the slot.
             // Failure is Relaxed as it is synchronized by a fence in failure branches.
-            let borrowed_ptr =
+            let protected_ptr =
                 match slot.compare_exchange(loading_ptr, ptr_checked, Relaxed, Relaxed) {
                     Ok(_) => ptr_checked,
                     // TODO
                     // With deferred reclamation, the load has been invalidated by the reclamation
-                    // of a detached Arc (`INVALIDATED`, `OWNED` without pointer, as `NULL` may be
+                    // of a detached Arc (`INVALIDATED`, `UPGRADED` without vtable, as `NULL` may be
                     // a helper), so it is retried; the Acquire fence synchronizes with the
                     // invalidation, so the swap of the reclaimed Arc happens before the retried
                     // load of `self.ptr`.
@@ -273,7 +273,7 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
                         continue;
                     }
                     // TODO
-                    // With deferred reclamation, the load has been helped with a borrow, the slot
+                    // With deferred reclamation, the load has been helped with a protection, the slot
                     // holding the helper's pointer, protected by the reclamation until a later one
                     // (see `help_loading_deferred`); the Acquire fence synchronizes with the help
                     // before using the Arc.
@@ -289,22 +289,22 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
                         debug_assert_eq!(owned_ptr.tag(), OWNED);
                         // A scan never updates an OWNED slot, so it can be released with a store.
                         slot.store(NULL, Release);
-                        break ArcPtrBorrow::new(owned_ptr.unset_tag(OWNED), None);
+                        break Guard::new(owned_ptr.unset_tag(OWNED), None);
                     }
                 };
-            if A::NULLABLE && borrowed_ptr.is_null() {
+            if A::NULLABLE && protected_ptr.is_null() {
                 // The slot holds `NULL`, i.e. is free.
-                break ArcPtrBorrow::<A, D>::new(NULL, None);
+                break Guard::<A, D>::new(NULL, None);
             }
-            let borrow = ArcPtrBorrow::<A, D>::new(borrowed_ptr, Some(slot));
+            let guard = Guard::<A, D>::new(protected_ptr, Some(slot));
             // The extra slot must be released before releasing the upgraded pointer, as the
             // latter may reenter `load`.
             if node.is_extra_slot(slot) {
-                break borrow.clone().into();
+                break guard.clone().into();
             }
-            // SAFETY: `slot` is one of the node's borrow slots, but not the extra slot
-            unsafe { node.set_next_borrow_slot_after(slot) };
-            break borrow;
+            // SAFETY: `slot` is one of the node's slots, but not the extra slot
+            unsafe { node.set_next_slot_after(slot) };
+            break guard;
         };
         // If the generation overflows, the node must be released to avoid ABA
         // (it can't be reacquired as long as a reclamation holds a `GenerationGuard` of it).
@@ -332,19 +332,19 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
             // SAFETY: an upgraded slot contains a static vtable
             unsafe { ((*vtable).drop)(ptr) };
         }
-        borrow
+        guard
     }
 
     /// Loads an owned Arc.
     #[inline]
     pub fn load_owned(&self) -> A {
         let ptr = self.ptr.load(Self::LOAD_ORDERING);
-        // SAFETY: `INTO_OWNED` loads return a borrow without slot
+        // SAFETY: `INTO_OWNED` loads return a guard without slot
         unsafe { self.load_impl::<true>(ptr, None).into_owned_unchecked() }
     }
 
     #[cold]
-    fn load_impl_cold(&self, ptr: *mut ()) -> ArcPtrBorrow<A, D> {
+    fn load_impl_cold(&self, ptr: *mut ()) -> Guard<A, D> {
         self.load_impl::<false>(ptr, None)
     }
 
@@ -362,7 +362,7 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
     #[cold]
     #[inline(never)]
     fn reload_cache(&self, ptr: *mut ()) -> A {
-        // SAFETY: `INTO_OWNED` loads return a borrow without slot
+        // SAFETY: `INTO_OWNED` loads return a guard without slot
         unsafe { self.load_impl::<true>(ptr, None).into_owned_unchecked() }
     }
 
@@ -381,7 +381,7 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
 
 // TODO
 // `D::Swapped<A>` needs the `DomainExt` bound, see `Reclamation::swap_result`.
-impl<A: ArcPtr, D: DomainExt> AtomicArcPtr<A, D> {
+impl<A: ArcPtr, D: DomainExt> Atomic<A, D> {
     // TODO
     /// Stores the Arc and returns the previous one.
     ///
@@ -389,7 +389,7 @@ impl<A: ArcPtr, D: DomainExt> AtomicArcPtr<A, D> {
     /// barriers, each write then executes a heavy barrier, which slows down the whole program.
     ///
     /// With a [`DeferredReclamation`], it is wrapped into a [`Swapped`], which retires it when
-    /// dropped, detached from the `AtomicArc`: the loads concurrent with its future reclamation
+    /// dropped, detached from the `Atomic`: the loads concurrent with its future reclamation
     /// might be internally invalidated and retried, at most once per reclamation; see
     /// [`swap_static`](Self::swap_static) otherwise.
     #[inline]
@@ -401,7 +401,7 @@ impl<A: ArcPtr, D: DomainExt> AtomicArcPtr<A, D> {
     }
 
     // TODO
-    /// Stores the Arc and returns the previous one, retired with the `AtomicArc` reference when
+    /// Stores the Arc and returns the previous one, retired with the `Atomic` reference when
     /// dropped, so the loads concurrent with its future reclamation are helped instead of being
     /// invalidated, see [`swap`](Self::swap).
     ///
@@ -410,11 +410,11 @@ impl<A: ArcPtr, D: DomainExt> AtomicArcPtr<A, D> {
     #[inline]
     pub fn swap_static<R>(this: R, arc: A) -> Swapped<A, D>
     where
-        R: StableAtomicArcRef<Arc = A, Domain = D> + Send + Sync + 'static,
+        R: StableAtomicRef<Arc = A, Domain = D> + Send + Sync + 'static,
         D::Reclamation: DeferredReclamation,
     {
         let new_ptr = A::into_ptr(arc);
-        let prev_ptr = unsafe { this.atomic_arc().swap_ptr(new_ptr) };
+        let prev_ptr = unsafe { this.atomic().swap_ptr(new_ptr) };
         // SAFETY: `prev_ptr` has just been swapped out for `new_ptr`, with deferred reclamation
         unsafe { Swapped::new_static(this, prev_ptr, new_ptr) }
     }
@@ -428,7 +428,7 @@ impl<A: ArcPtr, D: DomainExt> AtomicArcPtr<A, D> {
         &self,
         current: C,
         new: A,
-    ) -> Result<D::Swapped<A>, ArcPtrBorrow<A, D>> {
+    ) -> Result<D::Swapped<A>, Guard<A, D>> {
         let new_ptr = A::into_ptr(new);
         let prev_ptr = unsafe { self.compare_exchange_ptr(C::as_ptr(current), new_ptr)? };
         // SAFETY: `prev_ptr` has just been swapped out for `new_ptr`
@@ -442,14 +442,14 @@ impl<A: ArcPtr, D: DomainExt> AtomicArcPtr<A, D> {
         this: R,
         current: C,
         new: A,
-    ) -> Result<Swapped<A, D>, ArcPtrBorrow<A, D>>
+    ) -> Result<Swapped<A, D>, Guard<A, D>>
     where
-        R: StableAtomicArcRef<Arc = A, Domain = D> + Send + Sync + 'static,
+        R: StableAtomicRef<Arc = A, Domain = D> + Send + Sync + 'static,
         D::Reclamation: DeferredReclamation,
     {
         let new_ptr = A::into_ptr(new);
-        let atomic_arc = this.atomic_arc();
-        let prev_ptr = unsafe { atomic_arc.compare_exchange_ptr(C::as_ptr(current), new_ptr)? };
+        let atomic = this.atomic();
+        let prev_ptr = unsafe { atomic.compare_exchange_ptr(C::as_ptr(current), new_ptr)? };
         // SAFETY: `prev_ptr` has just been swapped out for `new_ptr`, with deferred reclamation
         Ok(unsafe { Swapped::new_static(this, prev_ptr, new_ptr) })
     }
@@ -462,7 +462,7 @@ impl<A: ArcPtr, D: DomainExt> AtomicArcPtr<A, D> {
     pub fn try_update<F: FnMut(&A) -> Option<R>, R: Into<A>>(
         &self,
         mut f: F,
-    ) -> Result<D::Swapped<A>, ArcPtrBorrow<A, D>> {
+    ) -> Result<D::Swapped<A>, Guard<A, D>> {
         let mut current = self.load();
         while let Some(new) = f(&current) {
             match self.compare_exchange(&*current, new.into()) {
@@ -486,12 +486,12 @@ impl<A: ArcPtr, D: DomainExt> AtomicArcPtr<A, D> {
     pub fn fetch_update<F: FnMut(&A) -> Option<R>, R: Into<A>>(
         &self,
         f: F,
-    ) -> Result<D::Swapped<A>, ArcPtrBorrow<A, D>> {
+    ) -> Result<D::Swapped<A>, Guard<A, D>> {
         self.try_update(f)
     }
 }
 
-impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
+impl<A: ArcPtr, D: Domain> Atomic<A, D> {
     // TODO
     /// Stores the Arc, dropping the previous one, see [`swap`](Self::swap).
     #[inline]
@@ -531,7 +531,7 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
         &self,
         current: *mut (),
         new_ptr: *mut (),
-    ) -> Result<*mut (), ArcPtrBorrow<A, D>> {
+    ) -> Result<*mut (), Guard<A, D>> {
         match (self.ptr).compare_exchange(current, new_ptr, Self::SWAP_ORDERING, Acquire) {
             Ok(prev_ptr) => Ok(prev_ptr),
             Err(prev_ptr) => {
@@ -552,25 +552,25 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
         assert!(D::IMMEDIATE);
         let ptr = self.ptr.load_mut();
         // TODO
-        // A null pointer cannot be borrowed (and must not be scanned, as free slots are null)
+        // A null pointer cannot be protected (and must not be scanned, as free slots are null)
         if A::NULLABLE && ptr.is_null() {
             return unsafe { A::from_ptr(NULL) };
         }
         // TODO
-        // As there is no concurrent load, all borrows are visible. Asymmetric barrier normally
-        // requires a heavy barrier, but it is not necessary here if there is no borrow.
-        // Unsynchronized, stopped at the first borrow, with only an equality test per slot, so the
+        // As there is no concurrent load, all protections are visible. Asymmetric barrier normally
+        // requires a heavy barrier, but it is not necessary here if there is no protection.
+        // Unsynchronized, stopped at the first protection, with only an equality test per slot, so the
         // slot traversal is vectorized.
         if !D::ASYMMETRIC_BARRIERS || scan_domain::<D>(false, |_, slot_ptr, _| slot_ptr == ptr) {
             // TODO
-            // The scan transfers the ownership to the borrows. With `&mut self`, there is no
+            // The scan transfers the ownership to the protections. With `&mut self`, there is no
             // pending load to help, nor concurrent load to synchronize with: only the guard drops
             // of asymmetric barriers, which reset their slot with a plain store if there is no
             // ongoing reclamation, require the synchronization; otherwise, they swap their slot,
             // so the upgrade CAS is enough.
             scan_domain::<D>(D::ASYMMETRIC_BARRIERS, |slot, slot_ptr, _| {
                 if slot_ptr == ptr {
-                    unsafe { Self::upgrade_borrow(slot, ptr) };
+                    unsafe { Self::upgrade_protected(slot, ptr) };
                 }
                 false
             });
@@ -590,17 +590,17 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
 
     // TODO
     /// With immediate reclamation, scans all the domain's slots for the previous pointer of the
-    /// `AtomicArc`, transferring its ownership to its borrows, and returns it.
+    /// `Atomic`, transferring its ownership to its protections, and returns it.
     ///
     /// The scan synchronizes with the concurrent loads, and the pending slow-path loads of the
-    /// `AtomicArc` are provided an owned pointer.
+    /// `Atomic` are provided an owned pointer.
     ///
-    /// The previous pointer is not scanned if it cannot be borrowed after being swapped out for
+    /// The previous pointer is not scanned if it cannot be protected after being swapped out for
     /// `new_ptr`: it is `new_ptr` itself (the swap has no effect), or it is null.
     ///
     /// # Safety
     ///
-    /// `prev_ptr` must have been swapped out of the `AtomicArc` for `new_ptr`, and is owned by the
+    /// `prev_ptr` must have been swapped out of the `Atomic` for `new_ptr`, and is owned by the
     /// returned Arc.
     #[inline(always)]
     pub(crate) unsafe fn reclaim(&self, prev_ptr: *mut (), new_ptr: *mut ()) -> A {
@@ -618,17 +618,17 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
         let mut helper = None;
         // TODO
         // A `move` closure capturing a reference to the helper: an owned helper (with its drop)
-        // prevented the vectorization of the borrow test.
+        // prevented the vectorization of the protection test.
         let helper = &mut helper;
         scan_domain::<D>(true, move |slot, mut slot_ptr, loading| {
             if loading.map_or(false, |loading| loading == self.addr()) {
                 slot_ptr = self.help_loading_immediate(slot, slot_ptr, helper);
             }
             // TODO
-            // The value in hand is a borrow of the previous pointer, which is neither null nor
+            // The value in hand is a protection of the previous pointer, which is neither null nor
             // tagged
             if slot_ptr == prev_ptr {
-                unsafe { Self::upgrade_borrow(slot, prev_ptr) };
+                unsafe { Self::upgrade_protected(slot, prev_ptr) };
             }
             false
         });
@@ -639,18 +639,18 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
     }
 
     // TODO
-    /// Transfers the ownership of a clone of the Arc to its borrow in the slot.
+    /// Transfers the ownership of a clone of the Arc to its protection in the slot.
     ///
     /// # Safety
     ///
     /// The pointer must be the one of an Arc of type `A`, which must not be dropped during the
     /// call.
     #[inline(always)]
-    unsafe fn upgrade_borrow(slot: SlotRef<D>, arc_ptr: *mut ()) {
+    unsafe fn upgrade_protected(slot: SlotRef<D>, arc_ptr: *mut ()) {
         // TODO
-        // With asymmetric barriers, a releasing borrow must not be upgraded, as the slot may be
+        // With asymmetric barriers, a releasing protection must not be upgraded, as the slot may be
         // reset with a plain store. Acquire fence, so the releasing flag is not older than the
-        // borrow (the flag is reset before storing it).
+        // protection (the flag is reset before storing it).
         if D::ASYMMETRIC_BARRIERS {
             fence(Acquire);
             if slot.releasing().load(Relaxed) {
@@ -662,23 +662,23 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
             let vtable = ptr::from_ref(A::DROP_VTABLE).cast_mut().cast::<()>();
             // TODO
             // Release, so the ownership transfer happens before the release of the pointer by the
-            // borrow.
+            // protection.
             slot.compare_exchange(arc_ptr, vtable.set_tag(UPGRADED), Release, Relaxed)
         });
     }
 
     // TODO
-    /// Provides the pending slow-path load of this `AtomicArc` in the `LOADING` slot, identified
+    /// Provides the pending slow-path load of this `Atomic` in the `LOADING` slot, identified
     /// by [`scan_domain`], with an owned pointer of the helper (immediate reclamation).
     ///
-    /// Returns the value in hand afterwards, to be tested as a borrow, or `NULL` if the slot has
+    /// Returns the value in hand afterwards, to be tested as a protection, or `NULL` if the slot has
     /// been provided.
     #[cold]
     pub(crate) fn help_loading_immediate(
         &self,
         slot: SlotRef<D>,
         slot_ptr: *mut (),
-        helper: &mut Option<ArcPtrBorrow<A, D>>,
+        helper: &mut Option<Guard<A, D>>,
     ) -> *mut () {
         let owned = match helper.as_mut() {
             // TODO
@@ -689,7 +689,7 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
             _ => helper.get_or_insert_with(|| self.load()),
         };
         // TODO
-        // On failure, the slow-path load may have borrowed the previous pointer in the meantime
+        // On failure, the slow-path load may have protected the previous pointer in the meantime
         owned
             .transfer_ownership(|owned_ptr| {
                 // TODO
@@ -701,14 +701,14 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
     }
 
     // TODO
-    /// Provides the pending slow-path load of this `AtomicArc` in the `LOADING` slot, identified
-    /// by [`scan_domain`], with a borrow of the helper (deferred reclamation).
+    /// Provides the pending slow-path load of this `Atomic` in the `LOADING` slot, identified
+    /// by [`scan_domain`], with a protection of the helper (deferred reclamation).
     ///
-    /// Returns the value in hand afterwards, to be tested as a borrow, i.e. the helper's pointer
+    /// Returns the value in hand afterwards, to be tested as a protection, i.e. the helper's pointer
     /// if the slot has been provided.
     ///
     /// The helper is loaded once, as all the slots have already been read by the scan of the
-    /// reclamation. Its pointer is borrowed by the slot while still protected by the helper; as a
+    /// reclamation. Its pointer is protected by the slot while still protected by the helper; as a
     /// scan is not a snapshot, a reclamation could visit the slot before the help and the
     /// helper's slot after its release, so a clone of the helper is retired before its release,
     /// see `HelpingVTable`.
@@ -717,17 +717,17 @@ impl<A: ArcPtr, D: Domain> AtomicArcPtr<A, D> {
         &self,
         slot: SlotRef<D>,
         slot_ptr: *mut (),
-        helper: &mut Option<ArcPtrBorrow<A, D>>,
+        helper: &mut Option<Guard<A, D>>,
     ) -> *mut () {
         let helper_ptr = A::as_ptr(helper.get_or_insert_with(|| self.load()));
         // TODO
-        // Release, so the help happens before the use of the borrow by the loading thread.
+        // Release, so the help happens before the use of the protection by the loading thread.
         (slot.compare_exchange(slot_ptr, helper_ptr, Release, Relaxed))
             .map_or_else(|ptr| ptr, |_| helper_ptr)
     }
 }
 
-impl<A: NonNullArcPtr, D: Domain> AtomicArcPtr<Option<A>, D> {
+impl<A: NonNullArcPtr, D: Domain> Atomic<Option<A>, D> {
     /// Constructs a new Arc atomic storage with `None`.
     #[inline]
     #[cfg_attr(loom, const_fn::const_fn(cfg(false)))]
@@ -748,16 +748,16 @@ impl<A: NonNullArcPtr, D: Domain> AtomicArcPtr<Option<A>, D> {
         self.ptr.load(SeqCst).is_null()
     }
 
-    /// Loads a borrowed Arc, as an `Option`.
+    /// Loads a protected Arc, as an `Option`.
     ///
     /// See [`load`](Self::load).
     #[inline]
-    pub fn load_opt(&self) -> Option<ArcPtrBorrow<A, D>> {
+    pub fn load_opt(&self) -> Option<Guard<A, D>> {
         self.load().transpose()
     }
 }
 
-impl<A: ArcPtr, D: Domain> Drop for AtomicArcPtr<A, D> {
+impl<A: ArcPtr, D: Domain> Drop for Atomic<A, D> {
     fn drop(&mut self) {
         if D::IMMEDIATE {
             // SAFETY: self is not reused after
@@ -766,19 +766,19 @@ impl<A: ArcPtr, D: Domain> Drop for AtomicArcPtr<A, D> {
             let ptr = self.ptr.load_mut();
             if !(A::NULLABLE && ptr.is_null()) {
                 // TODO
-                // Retired without `AtomicArc`, so without requiring synchronization: with
-                // `&mut self`, the previous loads happen before, so all their borrows are visible
+                // Retired without `Atomic`, so without requiring synchronization: with
+                // `&mut self`, the previous loads happen before, so all their protections are visible
                 // to an unsynchronized scan, and there is no pending load to help. A is 'static by
                 // construction with a deferred reclamation, see `Reclaimable`.
                 let vtable = ptr::from_ref(A::DROP_VTABLE).cast_mut();
-                // SAFETY: the Arc is owned, without `AtomicArc`
+                // SAFETY: the Arc is owned, without `Atomic`
                 unsafe { Retired::<D>::new(ptr, vtable, NULL) }.retire();
             }
         }
     }
 }
 
-impl<A: ArcPtr + Default, D: Domain> Default for AtomicArcPtr<A, D>
+impl<A: ArcPtr + Default, D: Domain> Default for Atomic<A, D>
 where
     A: Reclaimable<D::Reclamation>,
 {
@@ -787,13 +787,13 @@ where
     }
 }
 
-impl<A: ArcPtr + fmt::Debug, D: Domain> fmt::Debug for AtomicArcPtr<A, D> {
+impl<A: ArcPtr + fmt::Debug, D: Domain> fmt::Debug for Atomic<A, D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("AtomicArcPtr").field(&*self.load()).finish()
+        f.debug_tuple("Atomic").field(&*self.load()).finish()
     }
 }
 
-impl<A: ArcPtr, D: Domain> From<A> for AtomicArcPtr<A, D>
+impl<A: ArcPtr, D: Domain> From<A> for Atomic<A, D>
 where
     A: Reclaimable<D::Reclamation>,
 {
@@ -802,7 +802,7 @@ where
     }
 }
 
-impl<A: NonNullArcPtr, D: Domain> From<A> for AtomicArcPtr<Option<A>, D>
+impl<A: NonNullArcPtr, D: Domain> From<A> for Atomic<Option<A>, D>
 where
     Option<A>: Reclaimable<D::Reclamation>,
 {
@@ -812,7 +812,7 @@ where
 }
 
 #[cfg(target_has_atomic = "ptr")]
-impl<T: Send + Sync, D: Domain> From<T> for AtomicArcPtr<StdArc<T>, D>
+impl<T: Send + Sync, D: Domain> From<T> for Atomic<StdArc<T>, D>
 where
     StdArc<T>: Reclaimable<D::Reclamation>,
 {
@@ -822,7 +822,7 @@ where
 }
 
 #[cfg(target_has_atomic = "ptr")]
-impl<T: Send + Sync, D: Domain> From<T> for AtomicArcPtr<Option<StdArc<T>>, D>
+impl<T: Send + Sync, D: Domain> From<T> for Atomic<Option<StdArc<T>>, D>
 where
     Option<StdArc<T>>: Reclaimable<D::Reclamation>,
 {
@@ -832,7 +832,7 @@ where
 }
 
 #[cfg(target_has_atomic = "ptr")]
-impl<T: Send + Sync, D: Domain> From<Option<T>> for AtomicArcPtr<Option<StdArc<T>>, D>
+impl<T: Send + Sync, D: Domain> From<Option<T>> for Atomic<Option<StdArc<T>>, D>
 where
     Option<StdArc<T>>: Reclaimable<D::Reclamation>,
 {
@@ -841,38 +841,42 @@ where
     }
 }
 
-/// A borrow of an Arc-like pointer, returned by [`AtomicArcPtr::load`].
+/// A guard of an Arc-like pointer, returned by [`Atomic::load`].
 ///
-/// In most cases, the borrowed Arc doesn't need to be cloned, hence the name.
+/// In most cases, the loaded Arc is protected and doesn't need to be cloned.
 #[must_use]
-pub struct ArcPtrBorrow<A: ArcPtr, D: Domain> {
+pub struct Guard<
+    A: ArcPtr,
+    #[cfg(not(feature = "default-domain"))] D: Domain,
+    #[cfg(feature = "default-domain")] D: Domain = crate::DefaultDomain,
+> {
     arc: ManuallyDrop<A>,
     slot: Option<SlotRef<D>>,
 }
 
-impl<A: ArcPtr + fmt::Debug, D: Domain> fmt::Debug for ArcPtrBorrow<A, D> {
+impl<A: ArcPtr + fmt::Debug, D: Domain> fmt::Debug for Guard<A, D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ArcPtrBorrow")
+        f.debug_struct("Guard")
             .field("arc", &self.arc)
             .field("slot", &self.slot)
             .finish()
     }
 }
 
-impl<A: ArcPtr, D: Domain> ArcPtrBorrow<A, D> {
+impl<A: ArcPtr, D: Domain> Guard<A, D> {
     #[inline(always)]
     pub(crate) fn new(ptr: *mut (), slot: Option<SlotRef<D>>) -> Self {
         let arc = ManuallyDrop::new(unsafe { A::from_ptr(ptr) });
         Self { arc, slot }
     }
 
-    /// Convert the borrow into an owned Arc.
+    /// Convert the guard into an owned Arc.
     ///
     /// The Arc may be cloned if it was not already the case.
     #[inline]
     pub fn into_owned(self) -> A {
         if self.slot.is_none() {
-            // SAFETY: the borrow has no slot
+            // SAFETY: the guard has no slot
             return unsafe { self.into_owned_unchecked() };
         }
         self.clone()
@@ -880,23 +884,23 @@ impl<A: ArcPtr, D: Domain> ArcPtrBorrow<A, D> {
 
     /// # Safety
     ///
-    /// The borrow must have no slot.
+    /// The guard must have no slot.
     #[inline(always)]
     pub(crate) unsafe fn into_owned_unchecked(self) -> A {
         debug_assert!(self.slot.is_none());
         unsafe { ManuallyDrop::take(&mut ManuallyDrop::new(self).arc) }
     }
 
-    /// Returns `true` if the borrow is outdated, i.e. the Arc currently stored in `atomic`
-    /// is not the borrowed one.
+    /// Returns `true` if the guard is outdated, i.e. the Arc currently stored in `atomic`
+    /// is not the protected one.
     #[inline]
-    pub fn is_outdated(&self, atomic: &AtomicArcPtr<A, D>) -> bool {
+    pub fn is_outdated(&self, atomic: &Atomic<A, D>) -> bool {
         atomic.ptr.load(SeqCst) != ArcPtr::as_ptr(&*self.arc)
     }
 
-    /// Reload the borrow if it is outdated.
+    /// Reload the guard if it is outdated.
     #[inline]
-    pub fn reload(&mut self, atomic: &AtomicArcPtr<A, D>) -> &mut Self {
+    pub fn reload(&mut self, atomic: &Atomic<A, D>) -> &mut Self {
         let ptr = atomic.ptr.load(SeqCst);
         if ptr != ArcPtr::as_ptr(&*self.arc) {
             *self = atomic.load_impl_cold(ptr);
@@ -905,24 +909,24 @@ impl<A: ArcPtr, D: Domain> ArcPtrBorrow<A, D> {
     }
 }
 
-impl<A: NonNullArcPtr, D: Domain> ArcPtrBorrow<Option<A>, D> {
-    /// Transpose a `ArcPtrBorrow<Option<A>, D>` into an `Option<ArcPtrBorrow<A, D>>`.
+impl<A: NonNullArcPtr, D: Domain> Guard<Option<A>, D> {
+    /// Transpose a `Guard<Option<A>, D>` into an `Option<Guard<A, D>>`.
     ///
     /// This operation should be optimized out in release build.
     #[inline(always)]
-    pub fn transpose(self) -> Option<ArcPtrBorrow<A, D>> {
+    pub fn transpose(self) -> Option<Guard<A, D>> {
         let this = ManuallyDrop::new(self);
-        Some(ArcPtrBorrow::new(A::as_ptr(this.arc.as_ref()?), this.slot))
+        Some(Guard::new(A::as_ptr(this.arc.as_ref()?), this.slot))
     }
 }
 
-impl<A: ArcPtr, D: Domain> Drop for ArcPtrBorrow<A, D> {
+impl<A: ArcPtr, D: Domain> Drop for Guard<A, D> {
     #[inline]
     fn drop(&mut self) {
         let ptr = A::as_ptr(&self.arc);
         if let Some(slot) = self.slot {
             // TODO
-            // With deferred reclamation, a borrow is never upgraded, so the slot can be reset with
+            // With deferred reclamation, a protection is never upgraded, so the slot can be reset with
             // a store. Release, so the use of the Arc happens before its drop by a reclamation
             // observing the free slot.
             if D::DEFERRED {
@@ -938,7 +942,7 @@ impl<A: ArcPtr, D: Domain> Drop for ArcPtrBorrow<A, D> {
             // Otherwise, the slot is reset with a swap to handle concurrent upgrade.
             let slot_ptr = if D::ASYMMETRIC_BARRIERS {
                 // TODO
-                // Release, so a reclamation skipping the releasing borrow is synchronized with its
+                // Release, so a reclamation skipping the releasing protection is synchronized with its
                 // use.
                 // The flag is reset by the next load using the slot.
                 slot.releasing().store(true, Release);
@@ -976,7 +980,7 @@ impl<A: ArcPtr, D: Domain> Drop for ArcPtrBorrow<A, D> {
     }
 }
 
-impl<A: ArcPtr, D: Domain> Deref for ArcPtrBorrow<A, D> {
+impl<A: ArcPtr, D: Domain> Deref for Guard<A, D> {
     type Target = A;
     #[inline]
     fn deref(&self) -> &Self::Target {
@@ -985,20 +989,20 @@ impl<A: ArcPtr, D: Domain> Deref for ArcPtrBorrow<A, D> {
 }
 
 // NonNullPtr bound to avoid collision with `Option::as_ref`
-impl<A: NonNullArcPtr, D: Domain> AsRef<A> for ArcPtrBorrow<A, D> {
+impl<A: NonNullArcPtr, D: Domain> AsRef<A> for Guard<A, D> {
     #[inline]
     fn as_ref(&self) -> &A {
         self
     }
 }
 
-impl<A: ArcPtr + fmt::Display, D: Domain> fmt::Display for ArcPtrBorrow<A, D> {
+impl<A: ArcPtr + fmt::Display, D: Domain> fmt::Display for Guard<A, D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         (**self).fmt(f)
     }
 }
 
-impl<A: ArcPtr, D: Domain> From<A> for ArcPtrBorrow<A, D> {
+impl<A: ArcPtr, D: Domain> From<A> for Guard<A, D> {
     #[inline]
     fn from(value: A) -> Self {
         Self {
@@ -1008,9 +1012,9 @@ impl<A: ArcPtr, D: Domain> From<A> for ArcPtrBorrow<A, D> {
     }
 }
 
-impl<A: NonNullArcPtr, D: Domain> From<Option<ArcPtrBorrow<A, D>>> for ArcPtrBorrow<Option<A>, D> {
+impl<A: NonNullArcPtr, D: Domain> From<Option<Guard<A, D>>> for Guard<Option<A>, D> {
     #[inline]
-    fn from(value: Option<ArcPtrBorrow<A, D>>) -> Self {
+    fn from(value: Option<Guard<A, D>>) -> Self {
         match value.map(ManuallyDrop::new) {
             Some(a) => Self::new(A::as_ptr(&a.arc), a.slot),
             None => Self::new(NULL, None),
@@ -1018,12 +1022,12 @@ impl<A: NonNullArcPtr, D: Domain> From<Option<ArcPtrBorrow<A, D>>> for ArcPtrBor
     }
 }
 
-/// Result of [`AtomicArcPtr::load_cached_or_reload`].
+/// Result of [`Atomic::load_cached_or_reload`].
 pub enum CachedOrReloaded<'a, A: ArcPtr, D: Domain> {
     /// Cache Arc.
     Cached(&'a A),
     /// Reloaded Arc.
-    Reloaded(ArcPtrBorrow<A, D>),
+    Reloaded(Guard<A, D>),
 }
 
 impl<A: ArcPtr + fmt::Debug, D: Domain> fmt::Debug for CachedOrReloaded<'_, A, D> {
@@ -1055,73 +1059,73 @@ impl<A: ArcPtr, D: Domain> Deref for CachedOrReloaded<'_, A, D> {
     }
 }
 
-/// A type that dereferences to an [`AtomicArc`](AtomicArcPtr).
-pub trait AtomicArcRef {
-    /// The Arc pointer stored in the `AtomicArc`.
+/// A type that dereferences to an [`Atomic`].
+pub trait AtomicRef {
+    /// The Arc pointer stored in the `Atomic`.
     type Arc: ArcPtr;
-    /// The domain of the `AtomicArc`.
+    /// The domain of the `Atomic`.
     type Domain: Domain;
-    /// Returns a reference to the `AtomicArc`.
-    fn atomic_arc(&self) -> &AtomicArcPtr<Self::Arc, Self::Domain>;
+    /// Returns a reference to the `Atomic`.
+    fn atomic(&self) -> &Atomic<Self::Arc, Self::Domain>;
 }
 
-impl<A: ArcPtr, D: Domain> AtomicArcRef for AtomicArcPtr<A, D> {
+impl<A: ArcPtr, D: Domain> AtomicRef for Atomic<A, D> {
     type Arc = A;
     type Domain = D;
     #[inline(always)]
-    fn atomic_arc(&self) -> &AtomicArcPtr<A, D> {
+    fn atomic(&self) -> &Atomic<A, D> {
         self
     }
 }
 
-impl<T: Deref> AtomicArcRef for T
+impl<T: Deref> AtomicRef for T
 where
-    T::Target: AtomicArcRef,
+    T::Target: AtomicRef,
 {
-    type Arc = <T::Target as AtomicArcRef>::Arc;
-    type Domain = <T::Target as AtomicArcRef>::Domain;
+    type Arc = <T::Target as AtomicRef>::Arc;
+    type Domain = <T::Target as AtomicRef>::Domain;
     #[inline(always)]
-    fn atomic_arc(&self) -> &AtomicArcPtr<Self::Arc, Self::Domain> {
-        (**self).atomic_arc()
+    fn atomic(&self) -> &Atomic<Self::Arc, Self::Domain> {
+        (**self).atomic()
     }
 }
 
 // TODO
-/// An [`AtomicArcRef`] always referencing the same `AtomicArc`.
+/// An [`AtomicRef`] always referencing the same `Atomic`.
 ///
-/// See [`StableAtomicArcRef`] for the ones that can be swapped.
+/// See [`StableAtomicRef`] for the ones that can be swapped.
 ///
 /// # Safety
 ///
-/// Consecutive calls to [`AtomicArcRef::atomic_arc`] must return the same reference, and must not
+/// Consecutive calls to [`AtomicRef::atomic`] must return the same reference, and must not
 /// panic.
-pub unsafe trait StableAtomicArcRefBase: AtomicArcRef {}
+pub unsafe trait StableAtomicRefBase: AtomicRef {}
 
 // SAFETY: trivial
-unsafe impl<A: ArcPtr, D: Domain> StableAtomicArcRefBase for AtomicArcPtr<A, D> {}
+unsafe impl<A: ArcPtr, D: Domain> StableAtomicRefBase for Atomic<A, D> {}
 // SAFETY: trivial
-unsafe impl<A: StableAtomicArcRefBase + ?Sized> StableAtomicArcRefBase for &A {}
+unsafe impl<A: StableAtomicRefBase + ?Sized> StableAtomicRefBase for &A {}
 // SAFETY: trivial
-unsafe impl<A: StableAtomicArcRefBase + ?Sized> StableAtomicArcRefBase for Box<A> {}
+unsafe impl<A: StableAtomicRefBase + ?Sized> StableAtomicRefBase for Box<A> {}
 // SAFETY: trivial
 #[cfg(target_has_atomic = "ptr")]
-unsafe impl<A: StableAtomicArcRefBase + ?Sized> StableAtomicArcRefBase for StdArc<A> {}
+unsafe impl<A: StableAtomicRefBase + ?Sized> StableAtomicRefBase for StdArc<A> {}
 // SAFETY: trivial
 #[cfg(loom)]
-unsafe impl<A: StableAtomicArcRefBase + ?Sized> StableAtomicArcRefBase for loom::sync::Arc<A> {}
+unsafe impl<A: StableAtomicRefBase + ?Sized> StableAtomicRefBase for loom::sync::Arc<A> {}
 // SAFETY: trivial
 #[cfg(all(feature = "triomphe", not(target_pointer_width = "16")))]
-unsafe impl<A: StableAtomicArcRefBase + ?Sized> StableAtomicArcRefBase for triomphe::Arc<A> {}
+unsafe impl<A: StableAtomicRefBase + ?Sized> StableAtomicRefBase for triomphe::Arc<A> {}
 
 // TODO
-/// A [`StableAtomicArcRefBase`] convertible into a pointer, e.g. a reference or a smart pointer, so
+/// A [`StableAtomicRefBase`] convertible into a pointer, e.g. a reference or a smart pointer, so
 /// that it can be stored without allocation once erased.
 ///
 /// # Safety
 ///
 /// [`from_non_null`](Self::from_non_null) must restore the instance from the pointer returned by
 /// [`into_non_null`](Self::into_non_null).
-pub unsafe trait StableAtomicArcRef: StableAtomicArcRefBase + Sized {
+pub unsafe trait StableAtomicRef: StableAtomicRefBase + Sized {
     /// Converts the instance into a pointer.
     fn into_non_null(this: Self) -> NonNull<()>;
 
@@ -1134,7 +1138,7 @@ pub unsafe trait StableAtomicArcRef: StableAtomicArcRefBase + Sized {
 }
 
 // SAFETY: the reference is restored from its pointer
-unsafe impl<A: StableAtomicArcRefBase> StableAtomicArcRef for &A {
+unsafe impl<A: StableAtomicRefBase> StableAtomicRef for &A {
     #[inline(always)]
     fn into_non_null(this: Self) -> NonNull<()> {
         NonNull::from(this).cast()
@@ -1146,11 +1150,11 @@ unsafe impl<A: StableAtomicArcRefBase> StableAtomicArcRef for &A {
     }
 }
 
-macro_rules! stable_atomic_arc_ref_smart_pointer {
+macro_rules! stable_atomic_ref_smart_pointer {
     ($($(#[$attr:meta])* $ptr:ty),* $(,)?) => {$(
         $(#[$attr])*
         // SAFETY: the smart pointer is restored from its pointer
-        unsafe impl<A: StableAtomicArcRefBase> StableAtomicArcRef for $ptr {
+        unsafe impl<A: StableAtomicRefBase> StableAtomicRef for $ptr {
             #[inline(always)]
             fn into_non_null(this: Self) -> NonNull<()> {
                 // SAFETY: the pointer of a smart pointer is not null; casted with `as`, as it is
@@ -1166,7 +1170,7 @@ macro_rules! stable_atomic_arc_ref_smart_pointer {
     )*};
 }
 
-stable_atomic_arc_ref_smart_pointer!(
+stable_atomic_ref_smart_pointer!(
     Box<A>,
     #[cfg(target_has_atomic = "ptr")]
     StdArc<A>,
@@ -1177,8 +1181,8 @@ stable_atomic_arc_ref_smart_pointer!(
 );
 
 // TODO
-/// Implements [`AtomicArcRef`] and [`StableAtomicArcRefBase`] for a type, from a chain of fields
-/// leading to a [`StableAtomicArcRefBase`].
+/// Implements [`AtomicRef`] and [`StableAtomicRefBase`] for a type, from a chain of fields
+/// leading to a [`StableAtomicRefBase`].
 ///
 /// The chain may only go through fields and built-in derefs (`&` and `Box`).
 ///
@@ -1188,48 +1192,48 @@ stable_atomic_arc_ref_smart_pointer!(
 ///
 /// ```rust
 /// # use std::sync::Arc;
-/// # use hazarc::AtomicArc;
+/// # use hazarc::Atomic;
 /// struct Config {
-///     inner: AtomicArc<usize>,
+///     inner: Atomic<Arc<usize>>,
 /// }
 /// struct Shared {
 ///     config: Box<Config>,
 /// }
-/// hazarc::atomic_arc_ref!(Shared => config.inner: AtomicArc<usize>);
+/// hazarc::atomic_ref!(Shared => config.inner: Atomic<Arc<usize>>);
 ///
 /// struct Outer(Shared);
-/// hazarc::atomic_arc_ref!(Outer => 0: Shared);
+/// hazarc::atomic_ref!(Outer => 0: Shared);
 ///
 /// let outer = Arc::new(Outer(Shared {
 ///     config: Box::new(Config {
-///         inner: AtomicArc::from(0),
+///         inner: Atomic::from(0),
 ///     }),
 /// }));
-/// assert_eq!(**AtomicArc::swap_static(outer.clone(), Arc::new(1)), 0);
+/// assert_eq!(**Atomic::swap_static(outer.clone(), Arc::new(1)), 0);
 /// assert_eq!(**outer.0.config.inner.load(), 1);
 /// ```
 ///
 /// ```rust,compile_fail
 /// # use std::sync::Arc;
-/// # use hazarc::AtomicArc;
+/// # use hazarc::Atomic;
 /// struct Config {
-///     inner: AtomicArc<usize>,
+///     inner: Atomic<Arc<usize>>,
 /// }
 /// struct Shared {
 ///     config: Arc<Config>,
 /// }
-/// hazarc::atomic_arc_ref!(Shared => config.inner: AtomicArc<usize>);
+/// hazarc::atomic_ref!(Shared => config.inner: Atomic<Arc<usize>>);
 /// ```
 #[macro_export]
-macro_rules! atomic_arc_ref {
-    ($ty:ty => $($field:tt).+ : $atomic_arc:ty) => {
-        impl $crate::atomic::AtomicArcRef for $ty {
-            type Arc = <$atomic_arc as $crate::atomic::AtomicArcRef>::Arc;
-            type Domain = <$atomic_arc as $crate::atomic::AtomicArcRef>::Domain;
+macro_rules! atomic_ref {
+    ($ty:ty => $($field:tt).+ : $atomic:ty) => {
+        impl $crate::atomic::AtomicRef for $ty {
+            type Arc = <$atomic as $crate::atomic::AtomicRef>::Arc;
+            type Domain = <$atomic as $crate::atomic::AtomicRef>::Domain;
             #[inline(always)]
-            fn atomic_arc(
+            fn atomic(
                 &self,
-            ) -> &$crate::atomic::AtomicArcPtr<Self::Arc, Self::Domain> {
+            ) -> &$crate::atomic::Atomic<Self::Arc, Self::Domain> {
                 let root: *const Self = self;
                 // TODO
                 // A user `Deref` in the chain implicitly autorefs a raw pointer dereference, which
@@ -1237,12 +1241,12 @@ macro_rules! atomic_arc_ref {
                 // ignoring it.
                 #[cfg(true)]
                 #[forbid(dangerous_implicit_autorefs)]
-                let field: *const $atomic_arc = unsafe { ::core::ptr::addr_of!((*root).$($field).+) };
-                <$atomic_arc as $crate::atomic::AtomicArcRef>::atomic_arc(unsafe { &*field })
+                let field: *const $atomic = unsafe { ::core::ptr::addr_of!((*root).$($field).+) };
+                <$atomic as $crate::atomic::AtomicRef>::atomic(unsafe { &*field })
             }
         }
-        unsafe impl $crate::atomic::StableAtomicArcRefBase for $ty where
-            $atomic_arc: $crate::atomic::StableAtomicArcRefBase
+        unsafe impl $crate::atomic::StableAtomicRefBase for $ty where
+            $atomic: $crate::atomic::StableAtomicRefBase
         {
         }
     };

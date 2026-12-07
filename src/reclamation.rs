@@ -1,5 +1,5 @@
 // TODO
-//! The reclamation of the Arcs swapped out of `AtomicArc`s: their scans, and the retired Arcs of a
+//! The reclamation of the Arcs swapped out of `Atomic`s: their scans, and the retired Arcs of a
 //! [`DeferredReclamation`](crate::domain::DeferredReclamation).
 
 use alloc::{
@@ -15,7 +15,7 @@ use core::{
 use crate::msrv::{prelude::*, StrictProvenance, VecExt};
 use crate::{
     arc::{ArcPtr, ArcPtrExt, DropVTable},
-    atomic::{AtomicArcPtr, StableAtomicArcRef, INVALIDATED, LOADING},
+    atomic::{Atomic, StableAtomicRef, INVALIDATED, LOADING},
     domain::{
         private, Domain, DomainNodeRef, GenerationGuard, PrivateDomainExt, SlotRef,
         SEQ_CST_LOAD_IS_FREE,
@@ -29,36 +29,36 @@ use crate::{
 };
 
 // TODO
-/// An Arc swapped out of an `AtomicArc` with a [`DeferredReclamation`], returned by
-/// [`AtomicArcPtr::swap`] and the other writes, see [`Reclamation::Swapped`].
+/// An Arc swapped out of an `Atomic` with a [`DeferredReclamation`], returned by
+/// [`Atomic::swap`] and the other writes, see [`Reclamation::Swapped`].
 ///
-/// The Arc may still be borrowed by previous loads, so it is retired when dropped, its reclamation
+/// The Arc may still be protected by previous loads, so it is retired when dropped, its reclamation
 /// being deferred and delegated to [`DomainExt::reclaim`](crate::domain::DomainExt::reclaim).
 ///
 /// [`Reclamation::Swapped`]: crate::domain::Reclamation::Swapped
 /// [`DeferredReclamation`]: crate::domain::DeferredReclamation
-#[must_use = "dropping it retires the Arc, use `AtomicArcPtr::store` if it is not needed"]
+#[must_use = "dropping it retires the Arc, use `Atomic::store` if it is not needed"]
 pub struct Swapped<A: ArcPtr, D: Domain> {
     arc: ManuallyDrop<A>,
     // TODO
     /// See [`Retired::vtable`].
     vtable: *mut DropVTable,
     // TODO
-    /// See [`Retired::atomic_arc`]; `NULL` if the Arc needs no scan before being dropped, i.e. if
+    /// See [`Retired::atomic`]; `NULL` if the Arc needs no scan before being dropped, i.e. if
     /// it is null or the Arc written by the swap.
-    atomic_arc: *mut (),
+    atomic: *mut (),
     _domain: PhantomData<D>,
 }
 
-// SAFETY: the Arc is owned, as well as the `AtomicArc` reference, which is `Send + Sync`
+// SAFETY: the Arc is owned, as well as the `Atomic` reference, which is `Send + Sync`
 unsafe impl<A: ArcPtr + Send, D: Domain> Send for Swapped<A, D> {}
-// SAFETY: the Arc is owned, as well as the `AtomicArc` reference, which is `Send + Sync`
+// SAFETY: the Arc is owned, as well as the `Atomic` reference, which is `Send + Sync`
 unsafe impl<A: ArcPtr + Sync, D: Domain> Sync for Swapped<A, D> {}
 
 impl<A: ArcPtr, D: Domain> Swapped<A, D> {
     // TODO
     /// Whether the swapped-out Arc needs a scan before being dropped: not if it is null, or the Arc
-    /// written by the swap, which is the one of the `AtomicArc`, owning another reference.
+    /// written by the swap, which is the one of the `Atomic`, owning another reference.
     #[inline(always)]
     fn needs_scan(prev_ptr: *mut (), new_ptr: *mut ()) -> bool {
         prev_ptr != new_ptr && !(A::NULLABLE && prev_ptr.is_null())
@@ -69,17 +69,13 @@ impl<A: ArcPtr, D: Domain> Swapped<A, D> {
     ///
     /// # Safety
     ///
-    /// `prev_ptr` must have been swapped out of the `AtomicArc` for `new_ptr`, in a domain with
+    /// `prev_ptr` must have been swapped out of the `Atomic` for `new_ptr`, in a domain with
     /// a [`DeferredReclamation`](crate::domain::DeferredReclamation).
     #[inline(always)]
-    pub(crate) unsafe fn new(
-        atomic_arc: &AtomicArcPtr<A, D>,
-        prev_ptr: *mut (),
-        new_ptr: *mut (),
-    ) -> Self {
+    pub(crate) unsafe fn new(atomic: &Atomic<A, D>, prev_ptr: *mut (), new_ptr: *mut ()) -> Self {
         debug_assert!(D::DEFERRED);
-        let atomic_arc = if Self::needs_scan(prev_ptr, new_ptr) {
-            ptr::from_ref(atomic_arc).cast_mut().cast()
+        let atomic = if Self::needs_scan(prev_ptr, new_ptr) {
+            ptr::from_ref(atomic).cast_mut().cast()
         } else {
             NULL
         };
@@ -87,28 +83,28 @@ impl<A: ArcPtr, D: Domain> Swapped<A, D> {
             // SAFETY: the reference released by the swap is owned, see the function contract
             arc: ManuallyDrop::new(unsafe { A::from_ptr(prev_ptr) }),
             vtable: ptr::from_ref(A::DROP_VTABLE).cast_mut(),
-            atomic_arc,
+            atomic,
             _domain: PhantomData,
         }
     }
 
     // TODO
-    /// The swapped-out Arc, retired with the `AtomicArc` reference when dropped: its pending loads
+    /// The swapped-out Arc, retired with the `Atomic` reference when dropped: its pending loads
     /// are helped.
     ///
     /// # Safety
     ///
     /// See [`Self::new`].
     #[inline(always)]
-    pub(crate) unsafe fn new_static<R>(atomic_arc: R, prev_ptr: *mut (), new_ptr: *mut ()) -> Self
+    pub(crate) unsafe fn new_static<R>(atomic: R, prev_ptr: *mut (), new_ptr: *mut ()) -> Self
     where
-        R: StableAtomicArcRef<Arc = A, Domain = D> + Send + Sync + 'static,
+        R: StableAtomicRef<Arc = A, Domain = D> + Send + Sync + 'static,
     {
         debug_assert!(D::DEFERRED);
-        let (vtable, atomic_arc) = if Self::needs_scan(prev_ptr, new_ptr) {
+        let (vtable, atomic) = if Self::needs_scan(prev_ptr, new_ptr) {
             let vtable = ptr::from_ref(R::HELPING_VTABLE).cast::<DropVTable>();
-            let atomic_arc = StableAtomicArcRef::into_non_null(atomic_arc).as_ptr();
-            (vtable.cast_mut().with_flag(HELPING), atomic_arc)
+            let atomic = StableAtomicRef::into_non_null(atomic).as_ptr();
+            (vtable.cast_mut().with_flag(HELPING), atomic)
         } else {
             (ptr::from_ref(A::DROP_VTABLE).cast_mut(), NULL)
         };
@@ -116,7 +112,7 @@ impl<A: ArcPtr, D: Domain> Swapped<A, D> {
             // SAFETY: the reference released by the swap is owned, see the function contract
             arc: ManuallyDrop::new(unsafe { A::from_ptr(prev_ptr) }),
             vtable,
-            atomic_arc,
+            atomic,
             _domain: PhantomData,
         }
     }
@@ -126,13 +122,13 @@ impl<A: ArcPtr, D: Domain> Drop for Swapped<A, D> {
     fn drop(&mut self) {
         // SAFETY: the Arc is not used after
         let arc = unsafe { ManuallyDrop::take(&mut self.arc) };
-        if self.atomic_arc.is_null() {
+        if self.atomic.is_null() {
             return drop(arc);
         }
         // TODO
         // The Arc is `'static`, as the reclamation is deferred, see `Reclaimable`
-        // SAFETY: the vtable and the `AtomicArc` come from the constructors
-        unsafe { Retired::<D>::new(A::into_ptr(arc), self.vtable, self.atomic_arc) }.retire();
+        // SAFETY: the vtable and the `Atomic` come from the constructors
+        unsafe { Retired::<D>::new(A::into_ptr(arc), self.vtable, self.atomic) }.retire();
     }
 }
 
@@ -158,49 +154,45 @@ impl<A: ArcPtr + fmt::Debug, D: Domain> fmt::Debug for Swapped<A, D> {
 }
 
 // TODO
-/// A retired Arc, with its vtable and its `AtomicArc`.
+/// A retired Arc, with its vtable and its `Atomic`.
 ///
-/// It owns the Arc and the `AtomicArc` reference, which are only dropped explicitly, through the
+/// It owns the Arc and the `Atomic` reference, which are only dropped explicitly, through the
 /// vtable: it has no `Drop`.
 pub(crate) struct Retired<D: Domain> {
     pub(crate) arc_ptr: *mut (),
     // TODO
     /// The [`DropVTable`] of the Arc, or a [`HelpingVTable`] flagged with [`HELPING`] if
-    /// `atomic_arc` is a reference (the flag is ignored once `atomic_arc` is null).
+    /// `atomic` is a reference (the flag is ignored once `atomic` is null).
     vtable: *mut DropVTable,
     // TODO
-    /// `NULL` without `AtomicArc` (the Arc has been scanned), the address of the `AtomicArc` (its
+    /// `NULL` without `Atomic` (the Arc has been scanned), the address of the `Atomic` (its
     /// pending loads are invalidated, and it is never dereferenced), or the
-    /// [`StableAtomicArcRef::into_non_null`] of the reference, with a [`HelpingVTable`] (its
+    /// [`StableAtomicRef::into_non_null`] of the reference, with a [`HelpingVTable`] (its
     /// pending loads are helped).
-    pub(crate) atomic_arc: *mut (),
+    pub(crate) atomic: *mut (),
     _domain: PhantomData<D>,
 }
 
-// SAFETY: the Arc is `Send + Sync` (`ArcPtr`), as well as the `AtomicArc` reference, see
-// `AtomicArcPtr::swap_static` (an address is never dereferenced), and the retired Arcs are
+// SAFETY: the Arc is `Send + Sync` (`ArcPtr`), as well as the `Atomic` reference, see
+// `Atomic::swap_static` (an address is never dereferenced), and the retired Arcs are
 // reclaimed by any thread
 unsafe impl<D: Domain> Send for Retired<D> {}
 
 impl<D: Domain> Retired<D> {
     // TODO
-    /// Erases the Arc, with its vtable and its `AtomicArc`.
+    /// Erases the Arc, with its vtable and its `Atomic`.
     ///
     /// # Safety
     ///
     /// The Arc must be owned, and `vtable` must be its `DROP_VTABLE`, or the flagged
-    /// `HELPING_VTABLE` of the reference `atomic_arc`, see [`Self::vtable`] and
-    /// [`Self::atomic_arc`].
-    pub(crate) unsafe fn new(
-        arc_ptr: *mut (),
-        vtable: *mut DropVTable,
-        atomic_arc: *mut (),
-    ) -> Self {
+    /// `HELPING_VTABLE` of the reference `atomic`, see [`Self::vtable`] and
+    /// [`Self::atomic`].
+    pub(crate) unsafe fn new(arc_ptr: *mut (), vtable: *mut DropVTable, atomic: *mut ()) -> Self {
         debug_assert!(!arc_ptr.is_null());
         Self {
             arc_ptr,
             vtable,
-            atomic_arc,
+            atomic,
             _domain: PhantomData,
         }
     }
@@ -210,7 +202,7 @@ impl<D: Domain> Retired<D> {
     ///
     /// # Safety
     ///
-    /// The Arc must be owned, and no longer borrowed.
+    /// The Arc must be owned, and no longer protected.
     pub(crate) unsafe fn drop_arc(self) {
         let vtable = self.vtable.without_flag(HELPING);
         // SAFETY: the vtable is static (a `HelpingVTable` starts with the `DropVTable`), and
@@ -241,7 +233,7 @@ impl<D: Domain> Retired<D> {
             // TODO
             // Acquire, so the reads of the handled entries happen before their overwrite; a stale
             // head only underestimates the free entries. `load_acquire`, as the retire often
-            // follows the swap of an `AtomicArc` (Release), see `LoadAcquire`.
+            // follows the swap of an `Atomic` (Release), see `LoadAcquire`.
             Some((tail, ring)) if tail.wrapping_sub(ring.head.load_acquire()) < ring.capacity => {
                 // SAFETY: the entry is free
                 unsafe { ring.entry(tail).write(self) };
@@ -356,14 +348,14 @@ pub struct ReclamationResult {
     // TODO
     /// Number of Arcs still retired, as reported by the reclamation, see
     /// [`DeferredReclamation::on_reclaim`]: by default, the ones kept for the next reclamation,
-    /// e.g. still borrowed.
+    /// e.g. still protected.
     ///
     /// [`DeferredReclamation::on_reclaim`]: crate::domain::DeferredReclamation::on_reclaim
     pub remaining: usize,
     // TODO
     /// Whether the scan of the domain's slots was synchronized with the concurrent loads (a heavy
     /// barrier with asymmetric barriers), i.e. whether some newly retired Arcs were acquired, or
-    /// some entries of replaced rings were taken: the still borrowed ones alone are reclaimed
+    /// some entries of replaced rings were taken: the still protected ones alone are reclaimed
     /// without synchronization.
     pub synchronized: bool,
 }
@@ -650,17 +642,17 @@ impl<D: Domain> Drop for AcquiredRing<D> {
 /// the preceding swap, by a barrier or SeqCst slot loads) if `synchronize` is true.
 // TODO
 /// Each slot is visited with its loaded value and, in a node with a `LOADING` slot, a
-/// [`LoadingAddr`] of its pending load, identified by [`loading_atomic_arc`]: a pending load must
-/// be handled before testing the value in hand afterwards as a borrow, the identification possibly
+/// [`LoadingAddr`] of its pending load, identified by [`loading_atomic_addr`]: a pending load must
+/// be handled before testing the value in hand afterwards as a protection, the identification possibly
 /// reloading it. No `LoadingAddr` means no
 /// pending load, an unidentified one, or no synchronization: pending loads are only identified by
 /// synchronized scans, and a slot becoming `LOADING` after the pre-pass is not identified either.
 ///
-/// Without synchronization, the visitor returns whether the slot is found, e.g. borrowed, and the
+/// Without synchronization, the visitor returns whether the slot is found, e.g. protected, and the
 /// scan stops after the first node with a found slot, returning whether a slot has been found.
 /// With synchronization, the scan is always complete, as all the pending loads must be handled:
 /// the visitor's result is ignored, and the scan returns `false`. A complete scan ends with an
-/// acquire fence, so the borrow releases observed happen before the scan's end.
+/// acquire fence, so the protection releases observed happen before the scan's end.
 #[inline(always)]
 pub(crate) fn scan_domain<D: Domain>(
     synchronize: bool,
@@ -690,10 +682,10 @@ pub(crate) fn scan_domain<D: Domain>(
         // TODO
         // With synchronization, i.e. `LOADING` handling, the slots of a node are ORed first, so a
         // node without used slot is skipped, and the `LOADING` handling is skipped in a node
-        // without `LOADING`, leaving only the borrow test. The decision is taken on a first read of
+        // without `LOADING`, leaving only the protection test. The decision is taken on a first read of
         // the slots, which the visit reloads: a slot becoming `LOADING` in between is not handled,
         // which is equivalent to a visit at the first read, after the synchronization too; the
-        // reloaded value is still tested as a borrow.
+        // reloaded value is still tested as a protection.
         if synchronize {
             // TODO
             // With asymmetric barriers, or without `SEQ_CST_LOAD_IS_FREE`, the scan starts with a
@@ -705,31 +697,31 @@ pub(crate) fn scan_domain<D: Domain>(
                 SeqCst
             };
             let mut all_slot_bits = 0;
-            for slot in node.borrow_slots() {
+            for slot in node.slots() {
                 all_slot_bits |= slot.load(ordering).addr();
             }
             if all_slot_bits == 0 {
                 continue;
             } else if all_slot_bits & LOADING == 0 {
                 // TODO
-                // `LOADING` (`10`) and `OWNED` (`11`) are the only tags with this bit, as the
+                // `LOADING` (`01`) and `OWNED` (`11`) are the only tags with this bit, as the
                 // pointers are aligned to 4.
-                for slot in node.borrow_slots() {
+                for slot in node.slots() {
                     visitor(slot, slot.load(ordering), None);
                 }
             } else {
-                for slot in node.borrow_slots() {
+                for slot in node.slots() {
                     let mut slot_ptr = slot.load(ordering);
-                    let loading = loading_atomic_arc(node, slot, &mut slot_ptr, ordering);
+                    let loading = loading_atomic_addr(node, slot, &mut slot_ptr, ordering);
                     visitor(slot, slot_ptr, loading);
                 }
             }
         } else {
             // TODO
-            // Without synchronization, the slots are only tested for borrows, whose releases are
+            // Without synchronization, the slots are only tested for protections, whose releases are
             // synchronized by the final fence.
             let mut found = false;
-            for slot in node.borrow_slots() {
+            for slot in node.slots() {
                 found |= visitor(slot, slot.load(Relaxed), None);
             }
             // TODO
@@ -742,7 +734,7 @@ pub(crate) fn scan_domain<D: Domain>(
         }
     }
     // TODO
-    // Acquire fence, so borrow releases observed by relaxed slot loads or by compare-exchange
+    // Acquire fence, so protection releases observed by relaxed slot loads or by compare-exchange
     // failures happen before the Arc(s) are reclaimed (the deferred helping of
     // `help_pending_loads` happens after it, so it has its own fence).
     fence(Acquire);
@@ -750,8 +742,8 @@ pub(crate) fn scan_domain<D: Domain>(
 }
 
 // TODO
-/// The `AtomicArc` address of a pending load, identified by a synchronized scan, see
-/// [`loading_atomic_arc`], with the [`GenerationGuard`] of its node.
+/// The `Atomic` address of a pending load, identified by a synchronized scan, see
+/// [`loading_atomic_addr`], with the [`GenerationGuard`] of its node.
 pub(crate) struct LoadingAddr<D: Domain> {
     addr: usize,
     _guard: GenerationGuard<D>,
@@ -779,14 +771,14 @@ impl<D: Domain> PartialEq<usize> for LoadingAddr<D> {
 /// Returns the [`LoadingAddr`] of the pending load of the slot, or `None` if the slot is not
 /// `LOADING`, or if a load without serialized writes cannot be identified anymore.
 ///
-/// Such a load is identified by the node's `atomic_arc_slot`, then the slot is reloaded
-/// in `slot_ptr`: if unchanged, `atomic_arc_slot` is the one of the generation; otherwise, the
-/// pending load may have completed by a borrow of a swapped out Arc, while `atomic_arc_slot` may
-/// come from a following load of another `AtomicArc`, so the reloaded value is in hand.
+/// Such a load is identified by the node's `atomic_addr_slot`, then the slot is reloaded
+/// in `slot_ptr`: if unchanged, `atomic_addr_slot` is the one of the generation; otherwise, the
+/// pending load may have completed by a protection of a swapped out Arc, while `atomic_addr_slot` may
+/// come from a following load of another `Atomic`, so the reloaded value is in hand.
 ///
 /// Only called by synchronized scans, the slot having been loaded with `ordering`, the one of the
 /// scan, see [`scan_domain`].
-fn loading_atomic_arc<D: Domain>(
+fn loading_atomic_addr<D: Domain>(
     node: DomainNodeRef<D>,
     slot: SlotRef<D>,
     slot_ptr: &mut *mut (),
@@ -817,8 +809,8 @@ fn loading_atomic_arc<D: Domain>(
         }
     }
     // TODO
-    // With Relaxed scan ordering, Acquire fence, so `atomic_arc_slot` stored before the
-    // `LOADING` value (Release) is observed, as well as the loads of the `AtomicArc` preceding
+    // With Relaxed scan ordering, Acquire fence, so `atomic_addr_slot` stored before the
+    // `LOADING` value (Release) is observed, as well as the loads of the `Atomic` preceding
     // it (for the monotonicity of the helping value).
     if relaxed {
         fence(Acquire);
@@ -826,24 +818,24 @@ fn loading_atomic_arc<D: Domain>(
     // TODO
     // Acquire load synchronizes with the release store in `load_slow`, so the following slot
     // reload cannot be stale. Otherwise, it would be possible to reload the same generation while
-    // the `atomic_arc_slot` would come from a future load of another `AtomicArc`.
-    let atomic_arc_slot = node.atomic_arc_slot().load(Acquire);
+    // the `atomic_addr_slot` would come from a future load of another `Atomic`.
+    let atomic_addr_slot = node.atomic_addr_slot().load(Acquire);
     let prev_slot_ptr = *slot_ptr;
     // TODO
     // Not part of the store-load ordering with loads, only Acquire to synchronize with
-    // a borrow release, which the final Acquire fence does with relaxed scan ordering.
+    // a protection release, which the final Acquire fence does with relaxed scan ordering.
     *slot_ptr = slot.load(if relaxed { Relaxed } else { Acquire });
     if *slot_ptr != prev_slot_ptr {
         return None;
     }
-    Some(LoadingAddr::new(atomic_arc_slot, guard))
+    Some(LoadingAddr::new(atomic_addr_slot, guard))
 }
 
 // TODO
-/// A pending load, identified by the reclamation scan, see [`loading_atomic_arc`].
+/// A pending load, identified by the reclamation scan, see [`loading_atomic_addr`].
 struct PendingLoad<D: Domain> {
     // TODO
-    /// The address of the loaded `AtomicArc`, released with the pending load.
+    /// The address of the loaded `Atomic`, released with the pending load.
     loading: LoadingAddr<D>,
     slot: SlotRef<D>,
     // TODO
@@ -852,49 +844,49 @@ struct PendingLoad<D: Domain> {
 }
 
 // TODO
-/// Helps the pending loads of the `AtomicArc` at `addr` with `help`, which returns the value in
-/// hand afterwards, removes them from `pending`, and adds these values to `borrows`; `help` is
+/// Helps the pending loads of the `Atomic` at `addr` with `help`, which returns the value in
+/// hand afterwards, removes them from `pending`, and adds these values to `protections`; `help` is
 /// dropped at the end, with what it owns.
 ///
-/// It must be called before testing for borrows any retired Arc of the same `AtomicArc`: a pending
-/// load may have completed with a borrow of one of them. Helping all the pending loads of an
-/// `AtomicArc` at its first retired Arc met is enough, as a pending load can only borrow an Arc of
-/// the `AtomicArc` it loads, and the retired Arcs without `AtomicArc` have been scanned, or come
-/// from a dropped `AtomicArc`.
+/// It must be called before testing for protections any retired Arc of the same `Atomic`: a pending
+/// load may have completed with a protection of one of them. Helping all the pending loads of an
+/// `Atomic` at its first retired Arc met is enough, as a pending load can only protect an Arc of
+/// the `Atomic` it loads, and the retired Arcs without `Atomic` have been scanned, or come
+/// from a dropped `Atomic`.
 ///
 /// The slots must not have been deallocated, see [`RetiredList::reclaim`].
 fn help_pending_loads<D: Domain>(
     pending: &mut Vec<PendingLoad<D>>,
     addr: usize,
-    borrows: &mut AddrSet,
+    protected: &mut AddrSet,
     mut help: impl FnMut(PendingLoad<D>) -> *mut (),
 ) {
     let pending_count = pending.len();
     for load in pending.extract_if(.., |load| load.loading == addr) {
-        borrows.push(help(load));
+        protected.push(help(load));
     }
     if pending.len() != pending_count {
         // TODO
-        // Acquire fence, so the borrow releases observed by failed compare-exchanges (Relaxed)
+        // Acquire fence, so the protection releases observed by failed compare-exchanges (Relaxed)
         // happen before the Arc is reclaimed: the final fence of the scan precedes the helping.
         fence(Acquire);
-        borrows.prepare_lookup();
+        protected.prepare_lookup();
     }
 }
 
 // TODO
-/// Invalidates the pending loads of a detached `AtomicArc`, see [`help_pending_loads`].
+/// Invalidates the pending loads of a detached `Atomic`, see [`help_pending_loads`].
 #[cold]
 fn invalidate_pending_loads<D: Domain>(
     pending: &mut Vec<PendingLoad<D>>,
     addr: usize,
-    borrows: &mut AddrSet,
+    protected: &mut AddrSet,
 ) {
-    help_pending_loads(pending, addr, borrows, |load| {
+    help_pending_loads(pending, addr, protected, |load| {
         // TODO
         // The pending load is invalidated (`INVALIDATED`), so it is retried, see `load_slow`.
         // Release, so the swap of the retired Arc happens before the retried load of the
-        // `AtomicArc` (Acquire fence after its failed compare-exchange).
+        // `Atomic` (Acquire fence after its failed compare-exchange).
         (load.slot)
             .compare_exchange(load.slot_ptr, INVALIDATED, Release, Relaxed)
             .map_or_else(|ptr| ptr, |_| NULL)
@@ -906,7 +898,7 @@ fn invalidate_pending_loads<D: Domain>(
 #[derive(Debug)]
 pub(crate) struct RetiredList<D: Domain> {
     // TODO
-    /// The retired Arcs left by the reclamations, taken by the next one: the still borrowed ones,
+    /// The retired Arcs left by the reclamations, taken by the next one: the still protected ones,
     /// the clones of the helpers, and the entries of the rings replaced by their owner while
     /// acquired; a reclamation storing its own merges the ones already stored, if any. Tagged with
     /// [`REQUIRES_SYNCHRONIZATION`] if some entries of replaced rings are not yet scanned.
@@ -926,7 +918,7 @@ impl<D: Domain> RetiredList<D> {
     }
 
     // TODO
-    /// Returns whether there is no retired Arc to reclaim, neither still borrowed, nor in the
+    /// Returns whether there is no retired Arc to reclaim, neither still protected, nor in the
     /// rings: flagged with [`NON_EMPTY`] with asymmetric barriers, acquired and tested otherwise
     /// (an acquired one counts as empty, as its entries are being reclaimed).
     pub(crate) fn is_empty(&self) -> bool {
@@ -943,7 +935,7 @@ impl<D: Domain> RetiredList<D> {
 
     // TODO
     /// Acquires the rings of the nodes, scans the domain's slots, drops the Arcs which are not
-    /// borrowed, and keeps the others with the remaining Arcs.
+    /// protected, and keeps the others with the remaining Arcs.
     pub(crate) fn reclaim(&self) -> ReclamationResult {
         let mut acquired = Vec::new();
         for node in D::state().nodes() {
@@ -960,8 +952,8 @@ impl<D: Domain> RetiredList<D> {
         // Avoids the scan when there is nothing to reclaim
         // TODO
         // Synchronized if some Arcs have been retired since the last reclamation (wyfo, as folly,
-        // only the ones retired by the drop of their `AtomicArc` and the clones of the helpers
-        // don't need it), including the entries of replaced rings; not for the still borrowed
+        // only the ones retired by the drop of their `Atomic` and the clones of the helpers
+        // don't need it), including the entries of replaced rings; not for the still protected
         // ones only, which have been scanned.
         // An acquired ring has entries: without asymmetric barriers, the empty ones are released
         // by `acquire_ring`; with them, an acquired ring was flagged, so it has entries, except a
@@ -974,21 +966,21 @@ impl<D: Domain> RetiredList<D> {
         // TODO
         // The swap retiring an Arc, and its scan if any, happen before the acquire of its ring
         // (release-acquire on the tail; with asymmetric barriers, before the heavy barrier below,
-        // see `Retired::retire`), so a borrow observed by the scan is also observed in
-        // the slots loaded after, or its release, and no new borrow of the retired Arc can be
+        // see `Retired::retire`), so a protection observed by the scan is also observed in
+        // the slots loaded after, or its release, and no new protection of the retired Arc can be
         // validated. Without scan, the pointer swap happens before the acquire, so the
         // synchronization below plays the role of the swap's one, and the pending loads of the
-        // `AtomicArc` are helped or invalidated.
-        let mut borrows = AddrSet::new();
+        // `Atomic` are helped or invalidated.
+        let mut protected = AddrSet::new();
         let mut pending = Vec::new();
         // TODO
         // All the non-null values are pushed, as testing the tag of every slot is measurably
-        // slower than a rare tagged value (`LOADING`, `OWNED`) in the borrows, which never matches
+        // slower than a rare tagged value (`LOADING`, `OWNED`) in the protections, which never matches
         // a retired pointer (neither null nor tagged).
         scan_domain::<D>(synchronized, |slot, slot_ptr, loading| {
             // TODO
             // The pending load is recorded, to be helped or invalidated by `help_pending_loads`
-            // before the retired Arcs of its `AtomicArc` are tested
+            // before the retired Arcs of its `Atomic` are tested
             if let Some(loading) = loading {
                 pending.push(PendingLoad {
                     loading,
@@ -998,36 +990,32 @@ impl<D: Domain> RetiredList<D> {
             }
             // TODO
             // The value in hand afterwards
-            borrows.push(slot_ptr);
+            protected.push(slot_ptr);
             false
         });
-        borrows.prepare_lookup();
+        protected.prepare_lookup();
         // TODO
         // The clones of the helpers, pushed to the remaining Arcs at the end, see
         // `HelpingVTable::help_pending_loads`
         let mut clones = Vec::new();
         // TODO
         // All the slots have been loaded after the acquires, followed by an acquire fence. Returns
-        // whether the Arc is still borrowed, dropping the `AtomicArc` reference in both cases (the
+        // whether the Arc is still protected, dropping the `Atomic` reference in both cases (the
         // field is reset); the Arc is dropped by the caller otherwise, once taken out of its ring,
         // so a panicking drop leaves the rings consistent.
-        let mut is_borrowed = |retired: &mut Retired<D>| {
-            if let Some(atomic_arc) = NonNull::new(retired.atomic_arc) {
-                retired.atomic_arc = NULL;
+        let mut is_protected = |retired: &mut Retired<D>| {
+            if let Some(atomic) = NonNull::new(retired.atomic) {
+                retired.atomic = NULL;
                 if retired.vtable.has_flag(HELPING) {
                     // TODO
-                    // The helping drops the `AtomicArc` reference, even without pending load, as
-                    // it must not be kept alive while the Arc is borrowed
+                    // The helping drops the `Atomic` reference, even without pending load, as
+                    // it must not be kept alive while the Arc is protected
                     let vtable = retired.vtable.without_flag(HELPING);
                     let helping_vtable = vtable.cast::<HelpingVTable<D>>();
                     // SAFETY: the reference is owned, and matches the vtable; the nodes are not
                     // deallocated
                     let clone = unsafe {
-                        ((*helping_vtable).help_pending_loads)(
-                            atomic_arc,
-                            &mut pending,
-                            &mut borrows,
-                        )
+                        ((*helping_vtable).help_pending_loads)(atomic, &mut pending, &mut protected)
                     };
                     if !clone.is_null() {
                         // SAFETY: the clone is owned, of the same Arc type, whose `DropVTable`
@@ -1035,28 +1023,28 @@ impl<D: Domain> RetiredList<D> {
                         clones.push(unsafe { Retired::new(clone, vtable, NULL) });
                     }
                 } else if !pending.is_empty() {
-                    let addr = atomic_arc.as_ptr().addr();
-                    invalidate_pending_loads(&mut pending, addr, &mut borrows);
+                    let addr = atomic.as_ptr().addr();
+                    invalidate_pending_loads(&mut pending, addr, &mut protected);
                 }
             }
-            borrows.contains(retired.arc_ptr)
+            protected.contains(retired.arc_ptr)
         };
         let mut reclaimed = 0;
         let mut drop_retired = |retired: Retired<D>| {
-            // SAFETY: the retired Arc is owned, and no longer borrowed
+            // SAFETY: the retired Arc is owned, and no longer protected
             unsafe { retired.drop_arc() };
             reclaimed += 1;
         };
         // TODO
-        // The still borrowed Arcs are kept, without `AtomicArc`; the others are removed before
+        // The still protected Arcs are kept, without `Atomic`; the others are removed before
         // being dropped. The entries not taken from the acquired rings on unwind stay in them,
         // released by their drop.
-        for retired in remaining.extract_if(|retired| !is_borrowed(retired)) {
+        for retired in remaining.extract_if(|retired| !is_protected(retired)) {
             drop_retired(retired);
         }
         for ring in acquired {
             for mut retired in ring {
-                if is_borrowed(&mut retired) {
+                if is_protected(&mut retired) {
                     remaining.push(retired);
                 } else {
                     drop_retired(retired);
@@ -1082,40 +1070,36 @@ impl<D: Domain> RetiredList<D> {
 const HELPING: usize = 0b1;
 
 // TODO
-/// Vtable of a retired Arc whose `AtomicArc` reference is kept to help its pending loads: the
+/// Vtable of a retired Arc whose `Atomic` reference is kept to help its pending loads: the
 /// [`DropVTable`] of the Arc, extended; `repr(C)`, so a pointer to it is also a pointer to its
 /// `DropVTable`, see [`Retired::drop_arc`].
 #[repr(C)]
 struct HelpingVTable<D: Domain> {
     drop: DropVTable,
     // TODO
-    /// Helps the pending loads of the `AtomicArc` reference with [`help_pending_loads`], then drops
+    /// Helps the pending loads of the `Atomic` reference with [`help_pending_loads`], then drops
     /// the reference; returns the pointer of a clone of the helper, or null, see below.
     help_pending_loads: unsafe fn(NonNull<()>, &mut Vec<PendingLoad<D>>, &mut AddrSet) -> *mut (),
 }
 
 // TODO
-/// [`HelpingVTable`] of a [`StableAtomicArcRef`].
-trait HelpingVTableExt: StableAtomicArcRef {
+/// [`HelpingVTable`] of a [`StableAtomicRef`].
+trait HelpingVTableExt: StableAtomicRef {
     const HELPING_VTABLE: &'static HelpingVTable<Self::Domain> = &HelpingVTable {
         drop: DropVTable {
             drop: <Self::Arc as ArcPtrExt>::DROP_VTABLE.drop,
         },
-        help_pending_loads: |atomic_arc, pending, borrows| {
+        help_pending_loads: |atomic, pending, protected| {
             // SAFETY: the pointer comes from `into_non_null`, and is restored once
-            let atomic_arc = unsafe { <Self as StableAtomicArcRef>::from_non_null(atomic_arc) };
-            let addr = atomic_arc.atomic_arc().addr();
+            let atomic = unsafe { <Self as StableAtomicRef>::from_non_null(atomic) };
+            let addr = atomic.atomic().addr();
             let mut helper = None;
             let helper_mut = &mut helper;
             // TODO
             // The reference is moved into the closure, so it is dropped at the end of
             // `help_pending_loads`
-            help_pending_loads(pending, addr, borrows, move |load| {
-                (atomic_arc.atomic_arc()).help_loading_deferred(
-                    load.slot,
-                    load.slot_ptr,
-                    helper_mut,
-                )
+            help_pending_loads(pending, addr, protected, move |load| {
+                (atomic.atomic()).help_loading_deferred(load.slot, load.slot_ptr, helper_mut)
             });
             // TODO
             // The helper's pointer may have been moved to helped slots, where it is only protected
@@ -1123,7 +1107,7 @@ trait HelpingVTableExt: StableAtomicArcRef {
             // remaining Arcs. The clone keeps the Arc alive until a reclamation testing it, which
             // observes the helped slots (the help happens before the store of the remaining Arcs,
             // which happens before their take), so it needs no synchronization, without
-            // `AtomicArc`. A null helper has nothing to protect.
+            // `Atomic`. A null helper has nothing to protect.
             match helper {
                 Some(helper) if !<Self::Arc as ArcPtr>::as_ptr(&helper).is_null() => {
                     ArcPtr::into_ptr(Self::Arc::clone(&helper))
@@ -1134,4 +1118,4 @@ trait HelpingVTableExt: StableAtomicArcRef {
     };
 }
 
-impl<A: StableAtomicArcRef> HelpingVTableExt for A {}
+impl<A: StableAtomicRef> HelpingVTableExt for A {}

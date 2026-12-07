@@ -12,7 +12,7 @@ pub use std::{cell::Cell, sync::atomic::fence, thread_local};
 
 use hazarc::{
     arc::ArcPtr,
-    atomic::AtomicArcPtr,
+    atomic::Atomic,
     domain::{Domain, DomainExt, DomainNode, DomainNodeStorage},
 };
 // TODO
@@ -68,9 +68,9 @@ fn with_reserved_node<D: Domain, R>(
 // TODO
 /// Domain usable with [`model`], whose writes depend on the reclamation.
 pub trait ModelDomain: Domain {
-    /// [`AtomicArcPtr::swap_static`], only with deferred reclamation.
+    /// [`Atomic::swap_static`], only with deferred reclamation.
     fn store_static<A: ArcPtr + Send + Sync + 'static>(
-        atomic_arc: std::sync::Arc<AtomicArcPtr<A, Self>>,
+        atomic: std::sync::Arc<Atomic<A, Self>>,
         arc: A,
     );
 
@@ -99,10 +99,10 @@ pub fn model<D: ModelDomain>(f: impl Fn() + Sync + Send + 'static) {
     {
         f();
         // TODO
-        // Until nothing is reclaimed, as the drops may retire, e.g. the drop of an `AtomicArc`
+        // Until nothing is reclaimed, as the drops may retire, e.g. the drop of an `Atomic`
         // whose last reference is held by a retired Arc (`retire_static`)
         while D::reclaim() > 0 {}
-        assert!(!D::has_retired(), "retired Arcs still borrowed");
+        assert!(!D::has_retired(), "retired Arcs still protected");
     }
     #[cfg(loom)]
     if std::any::TypeId::of::<D::Synchronization>()
@@ -134,7 +134,7 @@ pub fn model<D: ModelDomain>(f: impl Fn() + Sync + Send + 'static) {
             // TODO
             // See above
             while D::reclaim() > 0 {}
-            assert!(!D::has_retired(), "retired Arcs still borrowed");
+            assert!(!D::has_retired(), "retired Arcs still protected");
             // TODO
             // Loom resets its lazy statics, hence the domain state, at each iteration: its nodes
             // are deallocated, so the memory doesn't grow with the iterations.

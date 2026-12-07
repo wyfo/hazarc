@@ -2,12 +2,12 @@
 
 use crate::{
     arc::NonNullArcPtr,
-    atomic::{AtomicArcRef, CachedOrReloaded},
+    atomic::{AtomicRef, CachedOrReloaded},
 };
 
-/// A cache for a shared [`AtomicArc`](crate::atomic::AtomicArcPtr).
+/// A cache for a shared [`Atomic`](crate::atomic::Atomic).
 ///
-/// Built as a wrapper around [`AtomicArc::load_cached`](crate::atomic::AtomicArcPtr::load_cached),
+/// Built as a wrapper around [`Atomic::load_cached`](crate::atomic::Atomic::load_cached),
 /// it essentially makes loads of up-to-date Arcs free, but requires a mutable reference.
 ///
 /// As the cache stores the latest loaded Arc, it can delay its reclamation until a new Arc
@@ -17,9 +17,9 @@ use crate::{
 ///
 /// ```rust
 /// # use std::sync::Arc;
-/// # use hazarc::AtomicArc;
-/// let atomic_arc = Arc::new(AtomicArc::<usize>::from(0));
-/// let mut cache = hazarc::Cache::new(atomic_arc);
+/// # use hazarc::Atomic;
+/// let atomic = Arc::new(Atomic::<Arc<usize>>::from(0));
+/// let mut cache = hazarc::Cache::new(atomic);
 /// assert_eq!(**cache.load(), 0);
 /// ```
 ///
@@ -27,31 +27,31 @@ use crate::{
 ///
 /// ```rust
 /// # use std::sync::Arc;
-/// # use hazarc::AtomicOptionArc;
-/// let atomic_arc = Arc::new(AtomicOptionArc::<usize>::none());
-/// let mut cache = hazarc::Cache::new(atomic_arc);
+/// # use hazarc::Atomic;
+/// let atomic = Arc::new(Atomic::<Option<Arc<usize>>>::none());
+/// let mut cache = hazarc::Cache::new(atomic);
 /// assert_eq!(cache.load_opt(), None);
 /// ```
 #[derive(Debug, Clone)]
-pub struct Cache<A: AtomicArcRef> {
+pub struct Cache<A: AtomicRef> {
     inner: A,
     cached: A::Arc,
 }
 
-impl<A: AtomicArcRef> Cache<A> {
+impl<A: AtomicRef> Cache<A> {
     /// Constructs a new `Cache`, loading and storing the up-to-date Arc.
     #[inline]
     pub fn new(inner: A) -> Self {
-        let cached = inner.atomic_arc().load_owned();
+        let cached = inner.atomic().load_owned();
         Self { inner, cached }
     }
 
-    /// Accesses the inner shared `AtomicArc`.
+    /// Accesses the inner shared `Atomic`.
     pub fn inner(&self) -> &A {
         &self.inner
     }
 
-    /// Consumes the cache to returns the inner shared `AtomicArc`.
+    /// Consumes the cache to returns the inner shared `Atomic`.
     pub fn into_inner(self) -> A {
         self.inner
     }
@@ -59,7 +59,7 @@ impl<A: AtomicArcRef> Cache<A> {
     /// Returns a reference the cached Arc, updating it when it is outdated.
     #[inline]
     pub fn load(&mut self) -> &A::Arc {
-        self.inner.atomic_arc().load_cached(&mut self.cached)
+        self.inner.atomic().load_cached(&mut self.cached)
     }
 
     /// Returns a reference to the cached Arc if it is up-to-date, or loads the latest Arc.
@@ -71,11 +71,11 @@ impl<A: AtomicArcRef> Cache<A> {
     /// the cache construction.
     #[inline]
     pub fn load_shared(&self) -> CachedOrReloaded<'_, A::Arc, A::Domain> {
-        self.inner.atomic_arc().load_cached_or_reload(&self.cached)
+        self.inner.atomic().load_cached_or_reload(&self.cached)
     }
 }
 
-impl<A: AtomicArcRef<Arc = Option<B>>, B: NonNullArcPtr> Cache<A> {
+impl<A: AtomicRef<Arc = Option<B>>, B: NonNullArcPtr> Cache<A> {
     /// Returns a reference the cached Arc, updating it when it is outdated, as an `Option`.
     ///
     /// See [`load`](Self::load).
@@ -85,7 +85,7 @@ impl<A: AtomicArcRef<Arc = Option<B>>, B: NonNullArcPtr> Cache<A> {
     }
 }
 
-impl<A: AtomicArcRef> From<A> for Cache<A> {
+impl<A: AtomicRef> From<A> for Cache<A> {
     fn from(value: A) -> Self {
         Self::new(value)
     }
@@ -95,13 +95,13 @@ impl<A: AtomicArcRef> From<A> for Cache<A> {
 mod tests {
     use alloc::sync::Arc;
 
-    use crate::{atomic::AtomicArcPtr, domain::test_domain, AtomicArc, Cache};
+    use crate::{domain::test_domain, Atomic, Cache};
 
     #[test]
     fn cache() {
         test_domain!(TestDomain);
-        let atomic_arc = Arc::new(AtomicArc::<usize, TestDomain>::from(0));
-        let mut cache = Cache::new(atomic_arc);
+        let atomic = Arc::new(Atomic::<Arc<usize>, TestDomain>::from(0));
+        let mut cache = Cache::new(atomic);
         assert_eq!(**cache.load(), 0);
         cache.inner().store(1.into());
         assert_eq!(**cache.load(), 1);
@@ -111,8 +111,8 @@ mod tests {
     #[test]
     fn cache_option() {
         test_domain!(TestDomain);
-        let atomic_arc = Arc::new(AtomicArcPtr::<Option<Arc<usize>>, TestDomain>::from(0));
-        let mut cache = Cache::new(atomic_arc);
+        let atomic = Arc::new(Atomic::<Option<Arc<usize>>, TestDomain>::from(0));
+        let mut cache = Cache::new(atomic);
         assert_eq!(**cache.load_opt().unwrap(), 0);
         cache.inner().store(None);
         assert!(cache.load_opt().is_none());
