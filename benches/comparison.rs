@@ -363,9 +363,8 @@ impl<T: LoadBench> LoadBench for LoadSpin<T> {
     where
         Self: 'a;
     fn load(&self) -> Self::Guard<'_> {
-        let guard = self.0.load();
         hint::spin_loop();
-        guard
+        self.0.load()
     }
 }
 
@@ -481,6 +480,11 @@ fn hazarc_load_transient_immediate(b: Bencher) {
 fn hazarc_load_immediate(b: Bencher) {
     domain!(D, Sequential, Immediate);
     hazarc::Atomic::<Arc<_>, D>::bench_load(b, false);
+}
+#[divan::bench]
+fn hazarc_load_immediate_spin(b: Bencher) {
+    domain!(D, Sequential, Immediate);
+    LoadSpin::<hazarc::Atomic<Arc<_>, D>>::bench_load(b, false);
 }
 #[divan::bench]
 fn hazarc_load_membarrier_immediate(b: Bencher) {
