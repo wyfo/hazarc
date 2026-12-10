@@ -105,7 +105,7 @@ impl ReclamationLoop {
 
     // TODO
     /// Sets the period after which the reclamation task is called without wakeup, while it is not
-    /// idle, i.e. while some Arcs are retired below the threshold or still borrowed; applied from
+    /// idle, i.e. while some Arcs are retired below the threshold or still protected; applied from
     /// the next call.
     ///
     /// # Panics
@@ -303,7 +303,7 @@ impl<D: Domain> ThreadExecutor<D> {
 
     // TODO
     /// Sets the period after which the reclamation task is called without wakeup, while it is not
-    /// idle, i.e. while some Arcs are retired below the threshold or still borrowed (2 seconds by
+    /// idle, i.e. while some Arcs are retired below the threshold or still protected (2 seconds by
     /// default, as folly's `kSyncTimePeriod`), see [`ReclamationLoop::set_max_period`].
     pub fn set_max_period(&self, max_period: Duration) {
         self.executor.set_max_period(max_period);

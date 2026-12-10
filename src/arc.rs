@@ -6,7 +6,7 @@ use core::{mem, mem::ManuallyDrop, ops::Deref, pin::Pin, ptr};
 
 #[allow(unused_imports)]
 use crate::msrv::{hint, ResultExt, StrictProvenance};
-use crate::{atomic::ArcPtrBorrow, domain::Domain, utils::NULL};
+use crate::{atomic::Guard, domain::Domain, utils::NULL};
 
 /// An Arc-like pointer.
 ///
@@ -41,11 +41,11 @@ pub unsafe trait ArcPtr: Clone + Send + Sync {
 
 /// Type-erased drop function of an [`ArcPtr`] type.
 ///
-/// There is an interleaving where a pointer loaded by an `AtomicArc` can be upgraded by another
-/// `AtomicArc`, while the Arc has been reallocated in between, with possibly a different type,
+/// There is an interleaving where a pointer loaded by an `Atomic` can be upgraded by another
+/// `Atomic`, while the Arc has been reallocated in between, with possibly a different type,
 /// or mutably borrowed.
 ///
-/// As a consequence, the loaded pointer cannot be used for a borrow, and must be dropped. As its
+/// As a consequence, the loaded pointer cannot be used for a protection, and must be dropped. As its
 /// exact type cannot be known, its destructor must be passed with the upgrade.
 ///
 /// Wrapping the drop function pointer in a vtable ensures the required alignment.
@@ -201,7 +201,7 @@ unsafe impl<H: Send + Sync, T: Send + Sync> NonNullArcPtr for triomphe::ThinArc<
 /// A reference to an [`ArcPtr`].
 ///
 /// This trait exists to allow `Option<&A>` to be used when `&Option<A>` would be expected,
-/// e.g. [`AtomicArc::compare_exchange`](crate::atomic::AtomicArcPtr::compare_exchange).
+/// e.g. [`Atomic::compare_exchange`](crate::atomic::Atomic::compare_exchange).
 pub trait ArcRef<A: ArcPtr> {
     /// Returns a pointer of the referenced [`ArcPtr`].
     #[allow(clippy::wrong_self_convention)]
@@ -226,13 +226,13 @@ impl<A: NonNullArcPtr> ArcRef<Option<A>> for Option<&A> {
     }
 }
 
-impl<A: ArcPtr, D: Domain> ArcRef<A> for &ArcPtrBorrow<A, D> {
+impl<A: ArcPtr, D: Domain> ArcRef<A> for &Guard<A, D> {
     fn as_ptr(this: Self) -> *mut () {
         ArcRef::as_ptr(&**this)
     }
 }
 
-impl<A: NonNullArcPtr, D: Domain> ArcRef<Option<A>> for Option<&ArcPtrBorrow<A, D>> {
+impl<A: NonNullArcPtr, D: Domain> ArcRef<Option<A>> for Option<&Guard<A, D>> {
     fn as_ptr(this: Self) -> *mut () {
         ArcRef::as_ptr(this.map(AsRef::as_ref))
     }

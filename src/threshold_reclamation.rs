@@ -30,11 +30,11 @@ const IN_THREAD_PENDING: u8 = 2;
 
 // TODO
 /// The default [`DeferredReclamation`], reclaiming when the number of Arcs retired since the last
-/// reclamation, plus the ones still borrowed after it, reaches a threshold.
+/// reclamation, plus the ones still protected after it, reaches a threshold.
 ///
 /// The threshold is 32 by default, see [`set_threshold`](Self::set_threshold): a low threshold
 /// suits the main use case, with few writes, so the memory of the retired Arcs is not kept too
-/// long, the minimal period of an executor amortizing the bursts. The still borrowed Arcs, bounded
+/// long, the minimal period of an executor amortizing the bursts. The still protected Arcs, bounded
 /// by the slots, may reach it alone, a reclamation being only requested again if the previous one
 /// reclaimed some Arcs.
 ///
@@ -73,7 +73,7 @@ pub struct ThresholdReclamation<const MONOTONIC_STATIC_WRITES: bool = true> {
     /// The waker of the executor, see [`ThresholdReclamation::set_executor`].
     wake_executor: UnsafeCell<MaybeUninit<ErasedFn<bool>>>,
     // TODO
-    /// Whether the task is idle, nothing being retired nor borrowed: the countdown is then lowered
+    /// Whether the task is idle, nothing being retired nor protected: the countdown is then lowered
     /// by the threshold (to zero), so the first retire reaches the threshold and wakes the task up.
     /// Only written by the task.
     executor_idle: AtomicBool,
@@ -251,7 +251,7 @@ impl<const MONOTONIC_STATIC_WRITES: bool> DelegatedReclamation
     /// It reclaims the retired Arcs. A reclamation finding nothing makes the task idle: the next
     /// retire wakes the executor up, and the task then only returns the remaining Arcs, without
     /// reclaiming, as
-    /// if a reclamation had just happened. If the still borrowed Arcs reach the threshold, it wakes
+    /// if a reclamation had just happened. If the still protected Arcs reach the threshold, it wakes
     /// the executor up again.
     fn executor_reclaim<D: Domain<Reclamation = Self>>(&self) -> ReclamationResult {
         // TODO

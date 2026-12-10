@@ -1,18 +1,18 @@
 // TODO
-//! A wait-free [`AtomicArc`] optimized for read-intensive use cases.
+//! A wait-free [`Atomic`] optimized for read-intensive use cases.
 //!
 //! # Examples
 //!
 //! ```ignore
-//! use hazarc::AtomicArc;
+//! use hazarc::Atomic;
 //!
 //! struct Config {/* ... */}
 //!
-//! fn update_config(shared_cfg: &AtomicArc<Config> /* ... */) {
+//! fn update_config(shared_cfg: &Atomic<Arc<Config>> /* ... */) {
 //!     shared_cfg.store(/* ... */);
 //! }
 //!
-//! fn task(shared_cfg: &AtomicArc<Config>) {
+//! fn task(shared_cfg: &Atomic<Arc<Config>>) {
 //!     loop {
 //!         let cfg = shared_cfg.load();
 //!         /* ... */
@@ -20,20 +20,20 @@
 //! }
 //! ```
 //!
-//! `AtomicArc::load` is already very fast, but `Cache::load` is blazingly fast.
+//! `Atomic::load` is already very fast, but `Cache::load` is blazingly fast.
 //!
 //! ```ignore
 //! use std::sync::Arc;
 //!
-//! use hazarc::AtomicArc;
+//! use hazarc::Atomic;
 //!
 //! struct Config {/* ... */}
 //!
-//! fn update_config(shared_cfg: &AtomicArc<Config> /* ... */) {
+//! fn update_config(shared_cfg: &Atomic<Arc<Config>> /* ... */) {
 //!     shared_cfg.store(/* ... */);
 //! }
 //!
-//! fn spawn_task(shared_cfg: Arc<AtomicArc<Config>>) {
+//! fn spawn_task(shared_cfg: Arc<Atomic<Arc<Config>>>) {
 //!     thread::spawn(move || {
 //!         let mut cache = hazarc::Cache::new(shared_cfg);
 //!         loop {
@@ -55,12 +55,12 @@
 //! use hazarc::{
 //!     domain::{Domain, DomainExt, DomainState, Immediate, Sequential},
 //!     pthread::{PthreadKey, PthreadKeyCreated},
-//!     AtomicArc,
+//!     Atomic,
 //! };
 //!
 //! struct NoStdDomain;
 //! impl Domain for NoStdDomain {
-//!     const BORROW_SLOT_COUNT: usize = 2;
+//!     const PROTECTIONS_PER_NODE: usize = 2;
 //!     type Synchronization = Sequential;
 //!     type Reclamation = Immediate;
 //!     type NodeStorage = PthreadKeyCreated<Self>;
@@ -82,11 +82,11 @@
 //!
 //! struct Config {/* ... */}
 //!
-//! fn update_config(shared_cfg: &AtomicArc<Config, NoStdDomain> /* ... */) {
+//! fn update_config(shared_cfg: &Atomic<Arc<Config>, NoStdDomain> /* ... */) {
 //!     shared_cfg.store(/* ... */);
 //! }
 //!
-//! fn task(shared_cfg: &AtomicArc<Config, NoStdDomain>) {
+//! fn task(shared_cfg: &Atomic<Arc<Config>, NoStdDomain>) {
 //!     loop {
 //!         let cfg = shared_cfg.load();
 //!         /* ... */
@@ -96,7 +96,7 @@
 //!
 //! # Features
 //!
-//! - `default-domain` *(enabled by default)*: provides a default domain parameter to [`AtomicArc`]
+//! - `default-domain` *(enabled by default)*: provides a default domain parameter to [`Atomic`]
 //!   using standard thread-local storage.
 // TODO
 //! - `std`: implements [`DomainNodeStorage`](domain::DomainNodeStorage) for std thread-locals.
@@ -110,7 +110,7 @@
 //! # Serialized writes
 //!
 //! With [`Immediate`](domain::Immediate) reclamation, each write helps the pending loads of its
-//! `AtomicArc`. `Immediate<true>` assumes that the writes of each `AtomicArc` of the domain are
+//! `Atomic`. `Immediate<true>` assumes that the writes of each `Atomic` of the domain are
 //! serialized — with a mutex, a MPSC task, etc. It removes a small overhead from the non-critical
 //! path of reads, and a larger one from writes on 32-bit platforms. Concurrent writes are still
 //! safe with `Immediate<true>`, but can provoke non-monotonic reads, i.e. a subsequent load may
@@ -118,12 +118,12 @@
 //!
 //! # Synchronization and memory ordering
 //!
-//! The ordering of `AtomicArc` operations depends on the domain's [`Synchronization`]:
+//! The ordering of `Atomic` operations depends on the domain's [`Synchronization`]:
 //! - [`Sequential`]: all operations are [`SeqCst`], non-x86 architectures also emit a `SeqCst`
 //!   fence in reclamation.
 //! - [`AsymmetricBarriers`] implementations, e.g. `Membarrier` with `membarrier` feature: loads
 //!   are [`Acquire`], preceded by a [light barrier], and swaps are [`AcqRel`], followed by a
-//!   [heavy barrier] in reclamation. The barriers make it possible to use `AtomicArc` in a Dekker
+//!   [heavy barrier] in reclamation. The barriers make it possible to use `Atomic` in a Dekker
 //!   algorithm. However, loads and swaps are not part of the `SeqCst` total order, so independent
 //!   reads of independent writes (IRIW) may observe the writes in different orders.
 //!
@@ -142,14 +142,14 @@
 //!
 //! # Reclamation
 //!
-//! The Arc swapped out of an `AtomicArc` may still be borrowed by previous loads. Its reclamation
+//! The Arc swapped out of an `Atomic` may still be protected by previous loads. Its reclamation
 //! depends on the domain's [`Reclamation`]:
 //! - [`Immediate`] (the default): the reclamation is wait-free and always succeeds, as it
-//!   transfers the ownership of the Arc to its borrows, so it is dropped by the last of them.
+//!   transfers the ownership of the Arc to its protections, so it is dropped by the last of them.
 //! - a [`DeferredReclamation`]: the swapped-out Arc is retired, i.e. pushed into the domain's
-//!   retired Arcs to be dropped by a later reclamation, which fails if it is still borrowed.
-//!   `store` retires it, and [`swap`] returns a [`Swapped`] retiring it when dropped. The borrows'
-//!   release is cheaper, and borrows never drop Arcs. However, the Arcs must be `'static`.
+//!   retired Arcs to be dropped by a later reclamation, which fails if it is still protected.
+//!   `store` retires it, and [`swap`] returns a [`Swapped`] retiring it when dropped. The protections'
+//!   release is cheaper, and protections never drop Arcs. However, the Arcs must be `'static`.
 //!
 //! The writes return the swapped-out Arc as [`DomainExt::Swapped`], i.e. the Arc itself with
 //! [`Immediate`], or a [`Swapped`] with a [`DeferredReclamation`], both implementing
@@ -159,8 +159,8 @@
 //! Retired Arcs are reclaimed according to the [`DeferredReclamation`]: above a threshold of
 //! retired Arcs, in the retiring thread or by a background task, with [`ThresholdReclamation`] (the reclamation of
 //! the default domain), or as implemented by a custom one, e.g. only explicitly with
-//! [`DomainExt::reclaim`]. The ones still borrowed stay retired until a further
-//! reclamation, so a long-lived borrow delays their drop, and they accumulate if there is no
+//! [`DomainExt::reclaim`]. The ones still protected stay retired until a further
+//! reclamation, so a long-lived protection delays their drop, and they accumulate if there is no
 //! reclamation.
 //!
 //! The reclamation of retired Arcs is batched, which means a single `SeqCst` fence/heavy barrier
@@ -171,7 +171,7 @@
 //! [`Immediate`]: domain::Immediate
 //! [`DeferredReclamation`]: domain::DeferredReclamation
 //! [`ThresholdReclamation`]: domain::ThresholdReclamation
-//! [`swap`]: atomic::AtomicArcPtr::swap
+//! [`swap`]: atomic::Atomic::swap
 //! [`Swapped`]: atomic::Swapped
 //! [`DomainExt::Swapped`]: domain::DomainExt::Swapped
 //! [`DomainExt::reclaim`]: domain::DomainExt::reclaim
@@ -182,12 +182,12 @@
 //!
 //! #### Thread-local access
 //!
-//! [`AtomicArc::load`] relies on a domain's thread-local node which is lazily allocated and
+//! [`Atomic::load`] relies on a domain's thread-local node which is lazily allocated and
 //! inserted in the domain's global list on first access. As a consequence, the first
-//! `AtomicArc::load` for a given domain may not be wait-free.
+//! `Atomic::load` for a given domain may not be wait-free.
 //!
 //! It is however possible to [acquire the thread-local node] explicitly, with
-//! `D::acquire_thread_node()`, before using `AtomicArc`, making all subsequent accesses
+//! `D::acquire_thread_node()`, before using `Atomic`, making all subsequent accesses
 //! wait-free. Another solution is to pre-allocate the number of nodes required by the program.
 //! In that case, insertion into the domain's global list is bounded by the number of allocated
 //! nodes, and thread-local accesses are wait-free.
@@ -195,17 +195,17 @@
 //! #### Detached reclamation
 //!
 //! With a [`DeferredReclamation`], the Arcs swapped out by [`swap`] (and the other writes) are
-//! retired detached from their `AtomicArc`: their reclamation invalidates the pending loads of the
-//! `AtomicArc`, which are then retried. So `AtomicArc::load` is no longer wait-free, unless all the
-//! writes of the `AtomicArc` use [`AtomicArcPtr::swap_static`](atomic::AtomicArcPtr::swap_static)
-//! or [`AtomicArcPtr::compare_exchange_static`](atomic::AtomicArcPtr::compare_exchange_static),
+//! retired detached from their `Atomic`: their reclamation invalidates the pending loads of the
+//! `Atomic`, which are then retried. So `Atomic::load` is no longer wait-free, unless all the
+//! writes of the `Atomic` use [`Atomic::swap_static`](atomic::Atomic::swap_static)
+//! or [`Atomic::compare_exchange_static`](atomic::Atomic::compare_exchange_static),
 //! whose reclamations help the pending loads.
 //!
 //! ### Arc deallocation
 //!
-//! In case of a concurrent swap, a loaded [`ArcBorrow`] might contain the last reference to the
+//! In case of a concurrent swap, a loaded [`Guard`] might contain the last reference to the
 //! underlying Arc, which is thus deallocated on drop (with immediate reclamation). In some edge
-//! cases, an Arc can also be deallocated during `AtomicArc::load`.
+//! cases, an Arc can also be deallocated during `Atomic::load`.
 //!
 //! Those deallocations are not part of the algorithm itself, which only drop the [`ArcPtr`]
 //! instances.
@@ -214,7 +214,7 @@
 //!
 //! Non-serialized writes require handling the ABA problem with a generation counter, which can
 //! overflow on 32-bit platforms. On overflow, the thread-local node has to be released, and
-//! subsequent `AtomicArc::load` call may allocate a new node. As a consequence, wait-freedom is
+//! subsequent `Atomic::load` call may allocate a new node. As a consequence, wait-freedom is
 //! only guaranteed for at least 2^31 consecutive loads.
 //!
 //! ### Swap and reclamation
@@ -223,7 +223,7 @@
 //! number of atomic operations on each node. If the number of nodes is bounded as well — which
 //! should be the case most of the time — then the whole operation is wait-free.
 //!
-//! If there are concurrent swaps on the same `AtomicArc`, they may execute `AtomicArc::load`
+//! If there are concurrent swaps on the same `Atomic`, they may execute `Atomic::load`
 //! internally, with the same consequences on wait-freedom.
 //!
 //! Retiring an Arc, which a write does with deferred reclamation, writes it in the ring of the
@@ -264,36 +264,7 @@ mod msrv;
 mod serde;
 mod utils;
 
+pub use atomic::{Atomic, Guard};
+pub use cache::*;
 #[cfg(feature = "default-domain")]
 pub use domain::DefaultDomain;
-
-/// Alias for `AtomicArcPtr<Arc<T>>`
-#[cfg(target_has_atomic = "ptr")]
-#[cfg(feature = "default-domain")]
-#[cfg_attr(docsrs, doc(cfg(all())))]
-pub type AtomicArc<T, D = DefaultDomain> = atomic::AtomicArcPtr<alloc::sync::Arc<T>, D>;
-/// Alias for `AtomicArcPtr<Arc<T>>`
-#[cfg(target_has_atomic = "ptr")]
-#[cfg(not(feature = "default-domain"))]
-pub type AtomicArc<T, D> = atomic::AtomicArcPtr<alloc::sync::Arc<T>, D>;
-/// Alias for `AtomicArcPtr<Option<Arc<T>>>`
-#[cfg(target_has_atomic = "ptr")]
-#[cfg(feature = "default-domain")]
-#[cfg_attr(docsrs, doc(cfg(all())))]
-pub type AtomicOptionArc<T, D = DefaultDomain> =
-    atomic::AtomicArcPtr<Option<alloc::sync::Arc<T>>, D>;
-/// Alias for `AtomicArcPtr<Option<Arc<T>>>`
-#[cfg(target_has_atomic = "ptr")]
-#[cfg(not(feature = "default-domain"))]
-pub type AtomicOptionArc<T, D> = atomic::AtomicArcPtr<Option<alloc::sync::Arc<T>>, D>;
-/// Alias for `ArcPtrBorrow<Arc<T>>`
-#[cfg(target_has_atomic = "ptr")]
-#[cfg(feature = "default-domain")]
-#[cfg_attr(docsrs, doc(cfg(all())))]
-pub type ArcBorrow<T, D = DefaultDomain> = atomic::ArcPtrBorrow<alloc::sync::Arc<T>, D>;
-/// Alias for `ArcPtrBorrow<Arc<T>>`
-#[cfg(target_has_atomic = "ptr")]
-#[cfg(not(feature = "default-domain"))]
-pub type ArcBorrow<T, D> = atomic::ArcPtrBorrow<alloc::sync::Arc<T>, D>;
-
-pub use cache::*;

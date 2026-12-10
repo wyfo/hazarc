@@ -2,30 +2,30 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{
     arc::ArcPtr,
-    atomic::{ArcPtrBorrow, AtomicArcPtr, AtomicArcRef},
+    atomic::{Atomic, AtomicRef, Guard},
     domain::{Domain, Reclaimable},
     Cache,
 };
 
-impl<A: ArcPtr + Serialize, D: Domain> Serialize for AtomicArcPtr<A, D> {
+impl<A: ArcPtr + Serialize, D: Domain> Serialize for Atomic<A, D> {
     fn serialize<Ser: Serializer>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error> {
         self.load().serialize(serializer)
     }
 }
 
-impl<A: ArcPtr + Serialize, D: Domain> Serialize for ArcPtrBorrow<A, D> {
+impl<A: ArcPtr + Serialize, D: Domain> Serialize for Guard<A, D> {
     fn serialize<Ser: Serializer>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error> {
         (**self).serialize(serializer)
     }
 }
 
-impl<A: AtomicArcRef + Serialize> Serialize for Cache<A> {
+impl<A: AtomicRef + Serialize> Serialize for Cache<A> {
     fn serialize<Ser: Serializer>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error> {
         self.inner().serialize(serializer)
     }
 }
 
-impl<'de, A: ArcPtr + Deserialize<'de>, D: Domain> Deserialize<'de> for AtomicArcPtr<A, D>
+impl<'de, A: ArcPtr + Deserialize<'de>, D: Domain> Deserialize<'de> for Atomic<A, D>
 where
     A: Reclaimable<D::Reclamation>,
 {
@@ -34,13 +34,13 @@ where
     }
 }
 
-impl<'de, A: ArcPtr + Deserialize<'de>, D: Domain> Deserialize<'de> for ArcPtrBorrow<A, D> {
+impl<'de, A: ArcPtr + Deserialize<'de>, D: Domain> Deserialize<'de> for Guard<A, D> {
     fn deserialize<De: Deserializer<'de>>(deserializer: De) -> Result<Self, De::Error> {
         Ok(Self::from(A::deserialize(deserializer)?))
     }
 }
 
-impl<'de, A: AtomicArcRef + Deserialize<'de>> Deserialize<'de> for Cache<A> {
+impl<'de, A: AtomicRef + Deserialize<'de>> Deserialize<'de> for Cache<A> {
     fn deserialize<De: Deserializer<'de>>(deserializer: De) -> Result<Self, De::Error> {
         Ok(Self::new(A::deserialize(deserializer)?))
     }

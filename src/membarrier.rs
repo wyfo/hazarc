@@ -3,7 +3,7 @@
 //!
 //! `membarrier2` crate has not been used instead, as it has an unconditional dependency on `ctor`.
 //! Its support check, executed at load time, is replaced by `AsymmetricBarriers::init`, called in
-//! `AtomicArc` constructors.
+//! `Atomic` constructors.
 
 // TODO
 /// Process-wide memory barriers, with compiler fences as light barriers.
@@ -15,7 +15,7 @@
 /// [memory ordering](crate#synchronization-and-memory-ordering).
 ///
 /// It should not be used in combination with [`Cache`](crate::Cache), as its loads don't use any
-/// barrier as long as the `AtomicArc` is not updated, while reclamations still pay for the
+/// barrier as long as the `Atomic` is not updated, while reclamations still pay for the
 /// process-wide memory barrier.
 ///
 /// # Compatibility
@@ -35,7 +35,7 @@
 ///
 /// On ARM, process-wide memory barriers are only used on AArch64.
 ///
-/// On other platforms, `AtomicArc` operations are sequentially consistent, like with
+/// On other platforms, `Atomic` operations are sequentially consistent, like with
 /// [`Sequential`](crate::domain::Sequential).
 #[derive(Debug)]
 pub struct Membarrier;
@@ -84,7 +84,7 @@ unsafe impl crate::domain::AsymmetricBarriers for Membarrier {
     fn light_barrier() {
         // Without `membarrier` system call, the barrier falls back to `fence(SeqCst)`, unless there
         // is the `mprotect` fallback (only on x86).
-        // Relaxed, as the flag is set before any `AtomicArc` is constructed, except with const
+        // Relaxed, as the flag is set before any `Atomic` is constructed, except with const
         // constructors. Reading a stale `false` only executes a superfluous fence, while `true` can
         // only be read after the initialization, so `heavy_barrier` uses the `membarrier` system
         // call.
@@ -241,7 +241,7 @@ mod unix {
     #[inline]
     pub(super) fn heavy() {
         // The strategy is always loaded, even if `init` has already been called, as const
-        // constructed `AtomicArc` don't call it, so the flag may not be visible.
+        // constructed `Atomic` don't call it, so the flag may not be visible.
         match strategy() {
             Strategy::Membarrier => membarrier(),
             #[cfg(all(
