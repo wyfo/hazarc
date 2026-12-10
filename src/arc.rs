@@ -2,10 +2,14 @@
 
 #[cfg(target_has_atomic = "ptr")]
 use alloc::sync::Arc as StdArc;
+#[cfg(all(target_has_atomic = "ptr", target_pointer_width = "64"))]
+use alloc::sync::Weak;
 use core::{mem, mem::ManuallyDrop, ops::Deref, pin::Pin, ptr};
 
 #[allow(unused_imports)]
 use crate::msrv::{hint, ResultExt, StrictProvenance};
+#[allow(unused_imports)]
+use crate::utils::TaggedPtr;
 use crate::{atomic::Guard, domain::Domain, utils::NULL};
 
 /// An Arc-like pointer.
@@ -121,6 +125,41 @@ unsafe impl<T: Send + Sync> ArcPtr for StdArc<T> {
     #[inline(always)]
     fn as_ptr(arc: &Self) -> *mut () {
         StdArc::as_ptr(arc).cast_mut().cast()
+    }
+}
+
+/// Tag of [`Weak`] pointers, so a protection of a `Weak` is never mistaken for a protection of an
+/// `Arc` of the same allocation (and conversely), which would upgrade it with the wrong kind of
+/// reference.
+#[cfg(all(target_has_atomic = "ptr", target_pointer_width = "64"))]
+const WEAK_TAG: usize = 0b100;
+
+#[cfg(all(target_has_atomic = "ptr", target_pointer_width = "64"))]
+unsafe impl<T: Send + Sync> ArcPtr for Weak<T> {
+    const NULLABLE: bool = true;
+    #[inline(always)]
+    unsafe fn from_ptr(ptr: *mut ()) -> Self {
+        if ptr.is_null() {
+            return Weak::new();
+        }
+        unsafe { Weak::from_raw(ptr.without_flag(WEAK_TAG).cast()) }
+    }
+    #[inline(always)]
+    fn into_ptr(arc: Self) -> *mut () {
+        let ptr = <Self as ArcPtr>::as_ptr(&arc);
+        mem::forget(arc);
+        ptr
+    }
+    #[inline(always)]
+    fn as_ptr(arc: &Self) -> *mut () {
+        // `Weak::new()` has a dangling pointer, normalized to null.
+        if Weak::ptr_eq(arc, &Weak::new()) {
+            return NULL;
+        }
+        let ptr = Weak::as_ptr(arc).cast_mut().cast::<()>();
+        // The allocation holds `usize` reference counts, so the pointer is aligned to 8.
+        debug_assert!(!ptr.has_flag(WEAK_TAG));
+        ptr.with_flag(WEAK_TAG)
     }
 }
 
