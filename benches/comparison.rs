@@ -291,6 +291,29 @@ where
         self.load_opt()
     }
 }
+// TODO
+// Loads with `Atomic::load_transient`.
+struct LoadTransient<D: Domain>(hazarc::Atomic<Arc<usize>, D>)
+where
+    Arc<usize>: Reclaimable<D::Reclamation>;
+impl<D: Domain> Default for LoadTransient<D>
+where
+    Arc<usize>: Reclaimable<D::Reclamation>,
+{
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+impl<D: Domain> LoadBench for LoadTransient<D>
+where
+    Arc<usize>: Reclaimable<D::Reclamation>,
+{
+    const SLOT_COUNT: usize = D::PROTECTIONS_PER_NODE;
+    type Guard<'a> = hazarc::Guard<Arc<usize>, D>;
+    fn load(&self) -> Self::Guard<'_> {
+        self.0.load_transient()
+    }
+}
 #[cfg(all(feature = "pthread-domain", unix))]
 pthread_domain!(PthreadDomain, Membarrier, ThresholdReclamation; Self::key().create());
 #[cfg(all(feature = "pthread-domain", unix))]
@@ -405,6 +428,11 @@ fn hazarc_load_pthread_unsafe(b: Bencher) {
     hazarc::Atomic::<Arc<_>, UnsafePthreadDomain>::bench_load(b, false);
 }
 #[divan::bench]
+fn hazarc_load_transient(b: Bencher) {
+    domain!(D, Membarrier, ThresholdReclamation);
+    LoadTransient::<D>::bench_load(b, false);
+}
+#[divan::bench]
 fn hazarc_load_spin(b: Bencher) {
     domain!(D, Membarrier, ThresholdReclamation);
     LoadSpin::<hazarc::Atomic<Arc<_>, D>>::bench_load(b, false);
@@ -443,6 +471,11 @@ fn hazarc_store_contended(b: Bencher, threads: usize) {
 fn hazarc_load_sequential(b: Bencher) {
     domain!(D, Sequential, ThresholdReclamation);
     hazarc::Atomic::<Arc<_>, D>::bench_load(b, false);
+}
+#[divan::bench]
+fn hazarc_load_transient_immediate(b: Bencher) {
+    domain!(D, Sequential, Immediate);
+    LoadTransient::<D>::bench_load(b, false);
 }
 #[divan::bench]
 fn hazarc_load_immediate(b: Bencher) {

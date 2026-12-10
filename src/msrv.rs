@@ -1,20 +1,5 @@
 // 1.82: `addr_of` --> `&raw const`
 
-#[allow(dead_code)]
-pub(crate) trait OptionExt<T> {
-    #[allow(clippy::wrong_self_convention)]
-    fn is_none_or(self, f: impl FnOnce(T) -> bool) -> bool;
-}
-
-impl<T> OptionExt<T> for Option<T> {
-    fn is_none_or(self, f: impl FnOnce(T) -> bool) -> bool {
-        match self {
-            None => true,
-            Some(x) => f(x),
-        }
-    }
-}
-
 // TODO
 // Unstable: `Option<NonNull<T>>::or_null` (accepted, not implemented yet)
 #[allow(dead_code)]
@@ -106,6 +91,34 @@ impl<T> OffsetFromUnsigned<T> for *const T {
         let offset = unsafe { self.offset_from(origin) };
         unsafe { hint::assert_unchecked(offset >= 0) };
         offset as usize
+    }
+}
+
+// TODO
+// 1.80: `NonNull::add`/`NonNull::write`, 1.87: `NonNull::offset_from_unsigned`; shadowed by the
+// inherent methods when available
+#[allow(dead_code)]
+pub(crate) trait NonNullExt<T> {
+    unsafe fn add(self, count: usize) -> Self;
+    unsafe fn write(self, val: T);
+    unsafe fn offset_from_unsigned(self, origin: ptr::NonNull<T>) -> usize;
+}
+
+impl<T> NonNullExt<T> for ptr::NonNull<T> {
+    #[inline(always)]
+    unsafe fn add(self, count: usize) -> Self {
+        // SAFETY: same function contract, the result is in bounds of the allocation, so non-null
+        unsafe { ptr::NonNull::new_unchecked(self.as_ptr().add(count)) }
+    }
+    #[inline(always)]
+    unsafe fn write(self, val: T) {
+        // SAFETY: same function contract
+        unsafe { self.as_ptr().write(val) }
+    }
+    #[inline(always)]
+    unsafe fn offset_from_unsigned(self, origin: ptr::NonNull<T>) -> usize {
+        // SAFETY: same function contract
+        unsafe { (self.as_ptr().cast_const()).offset_from_unsigned(origin.as_ptr()) }
     }
 }
 

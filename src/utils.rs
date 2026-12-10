@@ -17,7 +17,7 @@ use core::{
 };
 
 #[allow(unused_imports)]
-use crate::msrv::{prelude::*, StrictProvenance};
+use crate::msrv::{prelude::*, NonNullExt, StrictProvenance};
 use crate::{
     loom::sync::atomic::{
         fence, AtomicPtr, AtomicUsize,
@@ -387,7 +387,7 @@ impl<T> ThinVec<T> {
             };
             self.header =
                 NonNull::new(ptr.cast()).unwrap_or_else(|| handle_alloc_error(new_layout));
-            self.header.as_ptr().write(ThinVecHeader {
+            self.header.write(ThinVecHeader {
                 len,
                 capacity: new_capacity,
             });

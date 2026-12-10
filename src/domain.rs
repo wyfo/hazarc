@@ -96,7 +96,7 @@ use core::{
 use crossbeam_utils::CachePadded;
 
 #[allow(unused_imports)]
-use crate::msrv::{prelude::*, OffsetFromUnsigned, OptionNonNullExt, StrictProvenance};
+use crate::msrv::{prelude::*, NonNullExt, OptionNonNullExt, StrictProvenance};
 use crate::{
     arc::ArcPtr,
     atomic::Atomic,
@@ -139,7 +139,8 @@ pub trait Domain: Sized + Send + Sync + 'static {
     // TODO
     /// Maximal number of Arcs protected at the same time by the guards of a node, i.e. loaded
     /// without incrementing their reference count; beyond it, [`Atomic::load`](crate::Atomic::load)
-    /// clones the Arc.
+    /// clones the Arc. A node has one more protection, dedicated to
+    /// [`Atomic::load_transient`](crate::Atomic::load_transient).
     const PROTECTIONS_PER_NODE: usize;
     /// Synchronization of `Atomic` operations: [`Sequential`] for sequentially consistent
     /// operations, or an [`AsymmetricBarriers`] implementation.
@@ -1126,7 +1127,9 @@ struct DomainNodeInner<D: Domain> {
     /// Ring of the Arcs retired by the owner, with a deferred reclamation, flagged with
     /// [`ACQUIRED`] by a reclamation, or [`NON_EMPTY`], see [`RetiredRing`].
     retired_ring: AtomicPtr<RetiredRingHeader>,
-    // slots + extra slot are stored at the end of DomainNodeInner
+    // TODO
+    // The transient slot, the clone slot, then the round-robin slots are stored at the end of
+    // DomainNodeInner
 }
 
 /// A static reference to a domain's node.
@@ -1185,10 +1188,26 @@ impl<D: Domain> DomainNodeRef<D> {
     /// asymmetric barriers and immediate reclamation.
     const SLOT_WORDS: usize = if D::RELEASING_FLAG { 2 } else { 1 };
 
+    // TODO
+    /// Number of slots: the transient slot, the clone slot, then the round-robin slots.
+    const SLOT_COUNT: usize = Self::ROUND_ROBIN_SLOTS_IDX + D::PROTECTIONS_PER_NODE;
+
+    // TODO
+    /// Index of the transient slot.
+    const TRANSIENT_SLOT_IDX: usize = 0;
+
+    // TODO
+    /// Index of the clone slot.
+    const CLONE_SLOT_IDX: usize = 1;
+
+    // TODO
+    /// Index of the first round-robin slot.
+    const ROUND_ROBIN_SLOTS_IDX: usize = 2;
+
     /// Returns the node allocation layout, and the offset of its slots.
     #[inline(always)]
     fn layout() -> (Layout, usize) {
-        let slot_words = (D::PROTECTIONS_PER_NODE + 1) * Self::SLOT_WORDS;
+        let slot_words = Self::SLOT_COUNT * Self::SLOT_WORDS;
         let (layout, slots_offset) = Layout::new::<DomainNodeInner<D>>()
             .extend(Layout::array::<AtomicPtr<()>>(slot_words).unwrap())
             .unwrap();
@@ -1201,15 +1220,15 @@ impl<D: Domain> DomainNodeRef<D> {
 
     #[inline(always)]
     fn slot(self, idx: usize) -> SlotRef<D> {
-        debug_assert!(idx <= D::PROTECTIONS_PER_NODE);
+        debug_assert!(idx < Self::SLOT_COUNT);
         #[cfg(loom)]
         node_field!(self.alive).get();
         let (_, slots_offset) = Self::layout();
         // SAFETY: the slots are in bounds of the node allocation
-        let slots = unsafe { self.as_ptr().cast::<u8>().add(slots_offset) }.cast::<AtomicPtr<()>>();
+        let slots = unsafe { self.node.cast::<u8>().add(slots_offset) }.cast::<AtomicPtr<()>>();
         SlotRef {
             // SAFETY: the index is in bounds of the node allocation
-            ptr: unsafe { NonNull::new_unchecked(slots.add(idx * Self::SLOT_WORDS)) },
+            ptr: unsafe { slots.add(idx * Self::SLOT_WORDS) },
             _domain: PhantomData,
         }
     }
@@ -1232,7 +1251,7 @@ impl<D: Domain> DomainNodeRef<D> {
             addr_of_mut!((*ptr).atomic_addr_slot).write(AtomicUsize::new(0));
             addr_of_mut!((*ptr).retired_ring).write(AtomicPtr::new(NULL.cast()));
             addr_of_mut!((*ptr).alive).write(loom::cell::Cell::new(()));
-            for i in 0..=D::PROTECTIONS_PER_NODE {
+            for i in 0..Self::SLOT_COUNT {
                 let slot = node.slot(i).ptr.as_ptr();
                 slot.write(AtomicPtr::new(NULL));
                 if D::RELEASING_FLAG {
@@ -1268,7 +1287,7 @@ impl<D: Domain> DomainNodeRef<D> {
             ptr::drop_in_place(addr_of_mut!((*ptr).generation_guards));
             ptr::drop_in_place(addr_of_mut!((*ptr).atomic_addr_slot));
             ptr::drop_in_place(addr_of_mut!((*ptr).retired_ring));
-            for i in 0..=D::PROTECTIONS_PER_NODE {
+            for i in 0..Self::SLOT_COUNT {
                 let slot = self.slot(i).ptr.as_ptr();
                 ptr::drop_in_place(slot);
                 if D::RELEASING_FLAG {
@@ -1356,13 +1375,21 @@ impl<D: Domain> DomainNodeRef<D> {
         }
     }
 
-    /// Returns the slots, followed by the extra slot.
+    // TODO
+    /// Returns all the slots: the transient slot, the clone slot, then the round-robin slots.
     #[inline(always)]
     pub(crate) fn slots(self) -> impl Iterator<Item = SlotRef<D>> + Clone {
-        (0..=D::PROTECTIONS_PER_NODE).map(move |idx| self.slot(idx))
+        (0..Self::SLOT_COUNT).map(move |idx| self.slot(idx))
     }
 
-    /// Returns the next slot in round-robin order, never the extra slot.
+    // TODO
+    /// Returns the round-robin slots.
+    #[inline(always)]
+    pub(crate) fn round_robin_slots(self) -> impl Iterator<Item = SlotRef<D>> + Clone {
+        (Self::ROUND_ROBIN_SLOTS_IDX..Self::SLOT_COUNT).map(move |idx| self.slot(idx))
+    }
+
+    /// Returns the next slot in round-robin order.
     #[inline(always)]
     pub(crate) fn next_slot(self) -> SlotRef<D> {
         assert!(D::PROTECTIONS_PER_NODE > 0, "no protection per node");
@@ -1371,22 +1398,21 @@ impl<D: Domain> DomainNodeRef<D> {
             _ => node_field!(self.next_slot_idx).get(),
         };
         // SAFETY: the index is always wrapped around `PROTECTIONS_PER_NODE`
-        // It lets the compiler know that the slot is not the extra slot.
+        // It lets the compiler know that the slot is a round-robin one.
         unsafe { hint::assert_unchecked(slot_idx < D::PROTECTIONS_PER_NODE) };
-        self.slot(slot_idx)
+        self.slot(Self::ROUND_ROBIN_SLOTS_IDX + slot_idx)
     }
 
     /// Sets the next slot in round-robin order after the given one.
     ///
     /// # Safety
-    ///
-    /// `slot` must be one of the node's slots, but not the extra slot.
+    // TODO
+    /// `slot` must be one of the node's round-robin slots.
     #[inline(always)]
     pub(crate) unsafe fn set_next_slot_after(self, slot: SlotRef<D>) {
         // SAFETY: same function contract
-        let slot_words =
-            unsafe { (slot.ptr.as_ptr()).offset_from_unsigned(self.slot(0).ptr.as_ptr()) };
-        let slot_idx = slot_words / Self::SLOT_WORDS;
+        let start_slot = self.slot(Self::ROUND_ROBIN_SLOTS_IDX);
+        let slot_idx = unsafe { slot.ptr.offset_from_unsigned(start_slot.ptr) / Self::SLOT_WORDS };
         // SAFETY: same function contract
         unsafe { hint::assert_unchecked(slot_idx < D::PROTECTIONS_PER_NODE) };
         if D::PROTECTIONS_PER_NODE > 1 {
@@ -1400,16 +1426,19 @@ impl<D: Domain> DomainNodeRef<D> {
         }
     }
 
-    /// Returns the extra slot, following the slots.
+    // TODO
+    /// Returns the transient slot, see [`Atomic::load_transient`](crate::Atomic::load_transient).
     #[inline(always)]
-    pub(crate) fn extra_slot(self) -> SlotRef<D> {
-        self.slot(D::PROTECTIONS_PER_NODE)
+    pub(crate) fn transient_slot(self) -> SlotRef<D> {
+        self.slot(Self::TRANSIENT_SLOT_IDX)
     }
 
-    /// Returns whether the given slot is the extra slot.
+    // TODO
+    /// Returns the clone slot, always free at the start of a load, used by the loads converted to
+    /// an owned Arc before returning.
     #[inline(always)]
-    pub(crate) fn is_extra_slot(self, slot: SlotRef<D>) -> bool {
-        slot.ptr == self.extra_slot().ptr
+    pub(crate) fn clone_slot(self) -> SlotRef<D> {
+        self.slot(Self::CLONE_SLOT_IDX)
     }
 
     node_field_getter!(atomic_addr_slot: AtomicUsize);
@@ -1474,15 +1503,13 @@ impl<D: Domain> fmt::Debug for DomainNodeRef<D> {
             "generation_guards",
             &node_field!(self.generation_guards).load(Relaxed),
         );
-        f.field(
-            "slots",
-            &fmt::from_fn(|f| {
-                let slots = self.slots().take(D::PROTECTIONS_PER_NODE);
-                f.debug_list().entries(slots).finish()
-            }),
-        )
-        .field("extra_slot", &self.extra_slot())
-        .finish_non_exhaustive()
+        f.field("transient_slot", &self.transient_slot())
+            .field("clone_slot", &self.clone_slot())
+            .field(
+                "slots",
+                &fmt::from_fn(|f| f.debug_list().entries(self.round_robin_slots()).finish()),
+            )
+            .finish_non_exhaustive()
     }
 }
 
@@ -1557,11 +1584,19 @@ impl<D> Clone for SlotRef<D> {
 }
 impl<D> Copy for SlotRef<D> {}
 
+impl<D> PartialEq for SlotRef<D> {
+    fn eq(&self, other: &Self) -> bool {
+        self.ptr == other.ptr
+    }
+}
+
+impl<D> Eq for SlotRef<D> {}
+
 impl<D: Domain> SlotRef<D> {
     #[inline(always)]
     pub(crate) fn releasing(&self) -> &AtomicBool {
         assert!(D::RELEASING_FLAG, "no releasing flag");
-        unsafe { &*self.ptr.as_ptr().add(1).cast::<AtomicBool>() }
+        unsafe { self.ptr.add(1).cast::<AtomicBool>().as_ref() }
     }
 }
 
