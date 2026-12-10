@@ -12,7 +12,7 @@ use core::{
 };
 
 #[allow(unused_imports)]
-use crate::msrv::{prelude::*, StrictProvenance, VecExt};
+use crate::msrv::{prelude::*, NonNullExt, StrictProvenance, VecExt};
 use crate::{
     arc::{ArcPtr, ArcPtrExt, DropVTable},
     atomic::{Atomic, StableAtomicRef, INVALIDATED, LOADING},
@@ -444,7 +444,7 @@ impl<D: Domain> RetiredRing<D> {
         };
         // SAFETY: the header is allocated, and not referenced elsewhere
         unsafe {
-            header.as_ptr().write(RetiredRingHeader {
+            header.write(RetiredRingHeader {
                 head: AtomicUsize::new(0),
                 tail: AtomicUsize::new(0),
                 capacity,

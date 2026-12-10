@@ -6,7 +6,7 @@ use alloc::sync::Arc as StdArc;
 use core::{fmt, marker::PhantomData, mem::ManuallyDrop, ops::Deref, ptr::NonNull};
 
 #[allow(unused_imports)]
-use crate::msrv::{prelude::*, OptionExt, StrictProvenance};
+use crate::msrv::{prelude::*, StrictProvenance};
 pub use crate::reclamation::Swapped;
 use crate::{
     arc::{ArcPtr, ArcPtrExt, ArcRef, DropVTable, NonNullArcPtr},
@@ -92,16 +92,26 @@ impl<A: ArcPtr, D: Domain> Atomic<A, D> {
         ptr::from_ref(&self.ptr).addr()
     }
 
-    // TODO
-    /// Ordering of the initial load of the pointer: SeqCst for a nullable Arc, as a null pointer is
-    /// returned without revalidation.
-    const LOAD_ORDERING: Ordering = if A::NULLABLE { SeqCst } else { Relaxed };
-
     /// Loads a protected Arc.
     #[inline]
     pub fn load(&self) -> Guard<A, D> {
-        let ptr = self.ptr.load(Self::LOAD_ORDERING);
-        self.load_impl::<false>(ptr, None)
+        self.load_impl(None, None, false, false)
+    }
+
+    // TODO
+    /// Loads a protected Arc, for a guard expected to be dropped before the next load of the
+    /// current thread.
+    ///
+    /// Unlike [`load`](Self::load), the protection uses a slot dedicated to transient loads, at a
+    /// fixed position in the thread's node, which saves the round-robin index of
+    /// [`load`](Self::load) and makes the common pattern of a short-lived guard faster. If a
+    /// transient guard of the thread is still alive, nothing is wrong: the load falls back to the
+    /// other slots, at the cost of a slot search; a guard held across an `.await`, or stored,
+    /// should use [`load`](Self::load), as it would slow down the transient loads of every other
+    /// task of the thread until its drop.
+    #[inline]
+    pub fn load_transient(&self) -> Guard<A, D> {
+        self.load_impl(None, None, true, false)
     }
 
     // TODO
@@ -116,43 +126,48 @@ impl<A: ArcPtr, D: Domain> Atomic<A, D> {
     pub fn load_reentrant(&self) -> Guard<A, D> {
         // Released after the load, the guard keeping its slot
         let node = D::acquire_node();
-        self.load_impl::<false>(self.ptr.load(Self::LOAD_ORDERING), Some(node.node_ref()))
+        self.load_impl(None, Some(node.node_ref()), false, false)
     }
 
+    // TODO
+    /// Loads a protected Arc, from the given pointer, or from the `Atomic` if none. The node is
+    /// the given one, or the thread-local one.
     #[inline(always)]
-    pub(crate) fn load_impl<const INTO_OWNED: bool>(
+    pub(crate) fn load_impl(
         &self,
-        ptr: *mut (),
+        mut ptr: Option<*mut ()>,
         node: Option<DomainNodeRef<D>>,
+        transient: bool,
+        into_owned: bool,
     ) -> Guard<A, D> {
-        if A::NULLABLE && ptr.is_null() {
-            return Guard::new(NULL, None);
+        // TODO
+        // A nullable Arc's pointer is loaded before getting the node, SeqCst as a null pointer is
+        // returned without revalidation (nor node); a non-nullable one is loaded after it, so it
+        // doesn't stay live across the node acquisition.
+        if A::NULLABLE {
+            ptr = ptr.or_else(|| Some(self.ptr.load(SeqCst)));
+            if ptr == Some(NULL) {
+                return Guard::new(NULL, None);
+            }
         }
+        let node = node.unwrap_or_else(D::acquired_thread_node);
+        // TODO
+        // Relaxed, as the pointer is revalidated after its protection
+        let ptr = ptr.unwrap_or_else(|| self.ptr.load(Relaxed));
         debug_assert!(!ptr.is_null());
         debug_assert_eq!(ptr.tag(), 0, "`ArcPtr` pointers must be aligned to 4");
-        // TODO
-        // The given node, or the thread-local one
-        let Some(node) = node.or_else(D::thread_node) else {
-            return self.load_acquire_node::<INTO_OWNED>(ptr);
-        };
-        self.load_with_node::<INTO_OWNED>(ptr, node)
-    }
-
-    #[cold]
-    fn load_acquire_node<const INTO_OWNED: bool>(&self, ptr: *mut ()) -> Guard<A, D> {
-        self.load_with_node::<INTO_OWNED>(ptr, D::acquired_thread_node())
-    }
-
-    #[inline(always)]
-    fn load_with_node<const INTO_OWNED: bool>(
-        &self,
-        ptr: *mut (),
-        node: DomainNodeRef<D>,
-    ) -> Guard<A, D> {
-        if INTO_OWNED || D::PROTECTIONS_PER_NODE == 0 {
-            return self.load_with_slot(ptr, node, node.extra_slot());
+        if into_owned || (!transient && D::PROTECTIONS_PER_NODE == 0) {
+            return self.load_with_slot(ptr, node, node.clone_slot());
         }
-        let slot = node.next_slot();
+        // TODO
+        // A transient load uses the transient slot, otherwise the next round-robin slot; if it is
+        // occupied, e.g. by a transient guard still alive, the load falls back to the first
+        // available slot.
+        let slot = if transient {
+            node.transient_slot()
+        } else {
+            node.next_slot()
+        };
         // A free slot may have been released by a guard dropped in another thread. Acquire, so the
         // use of the released protection happens before the (Release) store of the new one.
         // With asymmetric barriers, it also orders the reset of the releasing flag after its set.
@@ -191,17 +206,18 @@ impl<A: ArcPtr, D: Domain> Atomic<A, D> {
             return self.load_slow(ptr, node, slot);
         }
         let guard = Guard::<A, D>::new(ptr_checked, Some(slot));
-        if node.is_extra_slot(slot) {
+        if slot == node.clone_slot() {
             return guard.clone().into();
+        } else if slot != node.transient_slot() {
+            // SAFETY: `slot` is one of the node's round-robin slots
+            unsafe { node.set_next_slot_after(slot) };
         }
-        // SAFETY: `slot` is one of the node's slots, but not the extra slot
-        unsafe { node.set_next_slot_after(slot) };
         guard
     }
 
     #[cold]
     fn load_find_available_slot(&self, ptr: *mut (), node: DomainNodeRef<D>) -> Guard<A, D> {
-        let slot = (node.slots().take(D::PROTECTIONS_PER_NODE))
+        let slot = (node.round_robin_slots())
             // Acquire, see `load_impl`
             .find(|slot| slot.load(Acquire).is_null())
             .unwrap_or_else(|| {
@@ -211,7 +227,7 @@ impl<A: ArcPtr, D: Domain> Atomic<A, D> {
                     slots = D::PROTECTIONS_PER_NODE,
                     "no slot available, the loaded Arc is must be cloned"
                 );
-                node.extra_slot()
+                node.clone_slot()
             });
         self.load_with_slot(ptr, node, slot)
     }
@@ -297,13 +313,14 @@ impl<A: ArcPtr, D: Domain> Atomic<A, D> {
                 break Guard::<A, D>::new(NULL, None);
             }
             let guard = Guard::<A, D>::new(protected_ptr, Some(slot));
-            // The extra slot must be released before releasing the upgraded pointer, as the
+            // The clone slot must be released before releasing the upgraded pointer, as the
             // latter may reenter `load`.
-            if node.is_extra_slot(slot) {
+            if slot == node.clone_slot() {
                 break guard.clone().into();
+            } else if slot != node.transient_slot() {
+                // SAFETY: `slot` is one of the node's round-robin slots
+                unsafe { node.set_next_slot_after(slot) };
             }
-            // SAFETY: `slot` is one of the node's slots, but not the extra slot
-            unsafe { node.set_next_slot_after(slot) };
             break guard;
         };
         // If the generation overflows, the node must be released to avoid ABA
@@ -338,14 +355,16 @@ impl<A: ArcPtr, D: Domain> Atomic<A, D> {
     /// Loads an owned Arc.
     #[inline]
     pub fn load_owned(&self) -> A {
-        let ptr = self.ptr.load(Self::LOAD_ORDERING);
-        // SAFETY: `INTO_OWNED` loads return a guard without slot
-        unsafe { self.load_impl::<true>(ptr, None).into_owned_unchecked() }
+        // SAFETY: `into_owned` loads return a guard without slot
+        unsafe {
+            self.load_impl(None, None, false, true)
+                .into_owned_unchecked()
+        }
     }
 
     #[cold]
     fn load_impl_cold(&self, ptr: *mut ()) -> Guard<A, D> {
-        self.load_impl::<false>(ptr, None)
+        self.load_impl(Some(ptr), None, false, false)
     }
 
     /// Returns a reference to the cached Arc if it is up-to-date, or loads the latest Arc.
@@ -362,8 +381,11 @@ impl<A: ArcPtr, D: Domain> Atomic<A, D> {
     #[cold]
     #[inline(never)]
     fn reload_cache(&self, ptr: *mut ()) -> A {
-        // SAFETY: `INTO_OWNED` loads return a guard without slot
-        unsafe { self.load_impl::<true>(ptr, None).into_owned_unchecked() }
+        // SAFETY: `into_owned` loads return a guard without slot
+        unsafe {
+            self.load_impl(Some(ptr), None, false, true)
+                .into_owned_unchecked()
+        }
     }
 
     /// Returns a reference to the cached Arc, updating it when it is outdated.
@@ -536,7 +558,7 @@ impl<A: ArcPtr, D: Domain> Atomic<A, D> {
             Ok(prev_ptr) => Ok(prev_ptr),
             Err(prev_ptr) => {
                 drop(unsafe { A::from_ptr(new_ptr) });
-                Err(self.load_impl::<false>(prev_ptr, None))
+                Err(self.load_impl(Some(prev_ptr), None, false, false))
             }
         }
     }
