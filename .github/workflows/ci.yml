@@ -48,7 +48,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        features: [--no-default-features, "--no-default-features --features pthread-domain,serde"]
+        features: [--no-default-features, "--no-default-features --features pthread-domain --features serde"]
     steps:
       - uses: actions/checkout@v6
       - name: install toolchains
