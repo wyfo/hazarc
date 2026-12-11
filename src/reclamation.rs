@@ -655,6 +655,7 @@ impl<D: Domain> Drop for AcquiredRing<D> {
 /// acquire fence, so the protection releases observed happen before the scan's end.
 #[inline(always)]
 pub(crate) fn scan_domain<D: Domain>(
+    protections: usize,
     synchronize: bool,
     mut visitor: impl FnMut(SlotRef<D>, *mut (), Option<LoadingAddr<D>>) -> bool,
 ) -> bool {
@@ -697,7 +698,7 @@ pub(crate) fn scan_domain<D: Domain>(
                 SeqCst
             };
             let mut all_slot_bits = 0;
-            for slot in node.slots() {
+            for slot in node.slots(protections) {
                 all_slot_bits |= slot.load(ordering).addr();
             }
             if all_slot_bits == 0 {
@@ -706,11 +707,11 @@ pub(crate) fn scan_domain<D: Domain>(
                 // TODO
                 // `LOADING` (`01`) and `OWNED` (`11`) are the only tags with this bit, as the
                 // pointers are aligned to 4.
-                for slot in node.slots() {
+                for slot in node.slots(protections) {
                     visitor(slot, slot.load(ordering), None);
                 }
             } else {
-                for slot in node.slots() {
+                for slot in node.slots(protections) {
                     let mut slot_ptr = slot.load(ordering);
                     let loading = loading_atomic_addr(node, slot, &mut slot_ptr, ordering);
                     visitor(slot, slot_ptr, loading);
@@ -721,7 +722,7 @@ pub(crate) fn scan_domain<D: Domain>(
             // Without synchronization, the slots are only tested for protections, whose releases are
             // synchronized by the final fence.
             let mut found = false;
-            for slot in node.slots() {
+            for slot in node.slots(protections) {
                 found |= visitor(slot, slot.load(Relaxed), None);
             }
             // TODO
@@ -936,7 +937,11 @@ impl<D: Domain> RetiredList<D> {
     // TODO
     /// Acquires the rings of the nodes, scans the domain's slots, drops the Arcs which are not
     /// protected, and keeps the others with the remaining Arcs.
-    pub(crate) fn reclaim(&self) -> ReclamationResult {
+    ///
+    /// `protections` is the number of protections per node, a constant, see
+    /// [`Domain::DEFAULT_DOMAIN`].
+    #[inline(always)]
+    pub(crate) fn reclaim(&self, protections: usize) -> ReclamationResult {
         let mut acquired = Vec::new();
         for node in D::state().nodes() {
             if let Some(ring) = acquire_ring(node) {
@@ -977,7 +982,7 @@ impl<D: Domain> RetiredList<D> {
         // All the non-null values are pushed, as testing the tag of every slot is measurably
         // slower than a rare tagged value (`LOADING`, `OWNED`) in the protections, which never matches
         // a retired pointer (neither null nor tagged).
-        scan_domain::<D>(synchronized, |slot, slot_ptr, loading| {
+        scan_domain::<D>(protections, synchronized, |slot, slot_ptr, loading| {
             // TODO
             // The pending load is recorded, to be helped or invalidated by `help_pending_loads`
             // before the retired Arcs of its `Atomic` are tested
@@ -1006,11 +1011,10 @@ impl<D: Domain> RetiredList<D> {
         let mut is_protected = |retired: &mut Retired<D>| {
             if let Some(atomic) = NonNull::new(retired.atomic) {
                 retired.atomic = NULL;
-                if retired.vtable.has_flag(HELPING) {
+                if let Some(vtable) = retired.vtable.strip_flag(HELPING) {
                     // TODO
                     // The helping drops the `Atomic` reference, even without pending load, as
                     // it must not be kept alive while the Arc is protected
-                    let vtable = retired.vtable.without_flag(HELPING);
                     let helping_vtable = vtable.cast::<HelpingVTable<D>>();
                     // SAFETY: the reference is owned, and matches the vtable; the nodes are not
                     // deallocated

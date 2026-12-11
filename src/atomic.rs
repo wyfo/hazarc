@@ -157,7 +157,7 @@ impl<A: ArcPtr, D: Domain> Atomic<A, D> {
         debug_assert!(!ptr.is_null());
         debug_assert_eq!(ptr.tag(), 0, "`ArcPtr` pointers must be aligned to 4");
         if into_owned || (!transient && D::PROTECTIONS_PER_NODE == 0) {
-            return self.load_with_slot(ptr, node, node.clone_slot());
+            return self.load_with_slot(ptr, node, node.clone_slot(), node.protections());
         }
         // TODO
         // A transient load uses the transient slot, otherwise the next round-robin slot; if it is
@@ -168,13 +168,20 @@ impl<A: ArcPtr, D: Domain> Atomic<A, D> {
         } else {
             node.next_slot()
         };
+        // TODO
+        // Read right after the slot index, adjacent in the node, so the load is not delayed by the
+        // barriers below, see `Domain::DEFAULT_DOMAIN`.
+        let protections = node.protections();
         // A free slot may have been released by a guard dropped in another thread. Acquire, so the
         // use of the released protection happens before the (Release) store of the new one.
         // With asymmetric barriers, it also orders the reset of the releasing flag after its set.
-        if !slot.load(Acquire).is_null() {
-            return self.load_find_available_slot(ptr, node);
+        if slot.load(Acquire).is_null() {
+            self.load_with_slot(ptr, node, slot, protections)
+        } else if transient {
+            self.load_find_available_slot_transient(ptr, node)
+        } else {
+            self.load_find_available_slot(ptr, node)
         }
-        self.load_with_slot(ptr, node, slot)
     }
 
     #[inline(always)]
@@ -183,6 +190,7 @@ impl<A: ArcPtr, D: Domain> Atomic<A, D> {
         ptr: *mut (),
         node: DomainNodeRef<D>,
         slot: SlotRef<D>,
+        protections: usize,
     ) -> Guard<A, D> {
         // Reset the releasing flag of the previous protection. It can't be reset in Guard drop,
         // because it can happen in another thread.
@@ -210,9 +218,22 @@ impl<A: ArcPtr, D: Domain> Atomic<A, D> {
             return guard.clone().into();
         } else if slot != node.transient_slot() {
             // SAFETY: `slot` is one of the node's round-robin slots
-            unsafe { node.set_next_slot_after(slot) };
+            unsafe { node.set_next_slot_after(slot, protections) };
         }
         guard
+    }
+
+    #[cold]
+    fn load_find_available_slot_transient(
+        &self,
+        ptr: *mut (),
+        node: DomainNodeRef<D>,
+    ) -> Guard<A, D> {
+        #[cfg(feature = "tracing")]
+        tracing::warn!(
+            "`load_transient` called while a transient guard of the thread is still alive"
+        );
+        self.load_find_available_slot(ptr, node)
     }
 
     #[cold]
@@ -222,14 +243,10 @@ impl<A: ArcPtr, D: Domain> Atomic<A, D> {
             .find(|slot| slot.load(Acquire).is_null())
             .unwrap_or_else(|| {
                 #[cfg(feature = "tracing")]
-                tracing::trace!(
-                    domain = core::any::type_name::<D>(),
-                    slots = D::PROTECTIONS_PER_NODE,
-                    "no slot available, the loaded Arc is must be cloned"
-                );
+                tracing::trace!("no slot available, the loaded Arc is cloned");
                 node.clone_slot()
             });
-        self.load_with_slot(ptr, node, slot)
+        self.load_with_slot(ptr, node, slot, node.protections())
     }
 
     #[cold]
@@ -319,7 +336,7 @@ impl<A: ArcPtr, D: Domain> Atomic<A, D> {
                 break guard.clone().into();
             } else if slot != node.transient_slot() {
                 // SAFETY: `slot` is one of the node's round-robin slots
-                unsafe { node.set_next_slot_after(slot) };
+                unsafe { node.set_next_slot_after(slot, node.protections()) };
             }
             break guard;
         };
@@ -583,19 +600,27 @@ impl<A: ArcPtr, D: Domain> Atomic<A, D> {
         // requires a heavy barrier, but it is not necessary here if there is no protection.
         // Unsynchronized, stopped at the first protection, with only an equality test per slot, so the
         // slot traversal is vectorized.
-        if !D::ASYMMETRIC_BARRIERS || scan_domain::<D>(false, |_, slot_ptr, _| slot_ptr == ptr) {
+        if !D::ASYMMETRIC_BARRIERS
+            || scan_domain::<D>(D::PROTECTIONS_PER_NODE, false, |_, slot_ptr, _| {
+                slot_ptr == ptr
+            })
+        {
             // TODO
             // The scan transfers the ownership to the protections. With `&mut self`, there is no
             // pending load to help, nor concurrent load to synchronize with: only the guard drops
             // of asymmetric barriers, which reset their slot with a plain store if there is no
             // ongoing reclamation, require the synchronization; otherwise, they swap their slot,
             // so the upgrade CAS is enough.
-            scan_domain::<D>(D::ASYMMETRIC_BARRIERS, |slot, slot_ptr, _| {
-                if slot_ptr == ptr {
-                    unsafe { Self::upgrade_protected(slot, ptr) };
-                }
-                false
-            });
+            scan_domain::<D>(
+                D::PROTECTIONS_PER_NODE,
+                D::ASYMMETRIC_BARRIERS,
+                |slot, slot_ptr, _| {
+                    if slot_ptr == ptr {
+                        unsafe { Self::upgrade_protected(slot, ptr) };
+                    }
+                    false
+                },
+            );
         }
         unsafe { A::from_ptr(ptr) }
     }
@@ -642,18 +667,22 @@ impl<A: ArcPtr, D: Domain> Atomic<A, D> {
         // A `move` closure capturing a reference to the helper: an owned helper (with its drop)
         // prevented the vectorization of the protection test.
         let helper = &mut helper;
-        scan_domain::<D>(true, move |slot, mut slot_ptr, loading| {
-            if loading.map_or(false, |loading| loading == self.addr()) {
-                slot_ptr = self.help_loading_immediate(slot, slot_ptr, helper);
-            }
-            // TODO
-            // The value in hand is a protection of the previous pointer, which is neither null nor
-            // tagged
-            if slot_ptr == prev_ptr {
-                unsafe { Self::upgrade_protected(slot, prev_ptr) };
-            }
-            false
-        });
+        scan_domain::<D>(
+            D::PROTECTIONS_PER_NODE,
+            true,
+            move |slot, mut slot_ptr, loading| {
+                if loading.map_or(false, |loading| loading == self.addr()) {
+                    slot_ptr = self.help_loading_immediate(slot, slot_ptr, helper);
+                }
+                // TODO
+                // The value in hand is a protection of the previous pointer, which is neither null nor
+                // tagged
+                if slot_ptr == prev_ptr {
+                    unsafe { Self::upgrade_protected(slot, prev_ptr) };
+                }
+                false
+            },
+        );
         // TODO
         // Converted after the scan, so the Arc leaks if the scan panics
         // SAFETY: the reference released by the swap is owned, see the function contract

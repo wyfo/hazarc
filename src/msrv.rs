@@ -1,5 +1,7 @@
 // 1.82: `addr_of` --> `&raw const`
 
+use crate::loom::sync::atomic::{AtomicPtr, Ordering};
+
 // TODO
 // Unstable: `Option<NonNull<T>>::or_null` (accepted, not implemented yet)
 #[allow(dead_code)]
@@ -136,6 +138,54 @@ impl<T> BoxExt<T> for alloc::boxed::Box<T> {
     }
     unsafe fn from_non_null(ptr: ptr::NonNull<T>) -> Self {
         unsafe { Self::from_raw(ptr.as_ptr()) }
+    }
+}
+
+// TODO
+// 1.95: `AtomicPtr::update`, 1.91: `AtomicPtr::fetch_or`; shadowed by the inherent methods when
+// available (loom has `update`, not `fetch_or`)
+#[allow(dead_code)]
+pub(crate) trait AtomicPtrExt<T> {
+    fn update(
+        &self,
+        set_order: Ordering,
+        fetch_order: Ordering,
+        f: impl FnMut(*mut T) -> *mut T,
+    ) -> *mut T;
+    fn fetch_or(&self, val: usize, order: Ordering) -> *mut T {
+        let fetch_order = match order {
+            Ordering::Relaxed | Ordering::Release => Ordering::Relaxed,
+            Ordering::Acquire | Ordering::AcqRel => Ordering::Acquire,
+            _ => Ordering::SeqCst,
+        };
+        self.update(order, fetch_order, |ptr| ptr.map_addr(|addr| addr | val))
+    }
+}
+
+impl<T> AtomicPtrExt<T> for AtomicPtr<T> {
+    #[cfg(not(loom))]
+    fn update(
+        &self,
+        set_order: Ordering,
+        fetch_order: Ordering,
+        mut f: impl FnMut(*mut T) -> *mut T,
+    ) -> *mut T {
+        let mut prev = self.load(fetch_order);
+        loop {
+            match self.compare_exchange_weak(prev, f(prev), set_order, fetch_order) {
+                Ok(prev) => return prev,
+                Err(next) => prev = next,
+            }
+        }
+    }
+    #[cfg(loom)]
+    fn update(
+        &self,
+        set_order: Ordering,
+        fetch_order: Ordering,
+        f: impl FnMut(*mut T) -> *mut T,
+    ) -> *mut T {
+        AtomicPtr::update(self, set_order, fetch_order, f)
     }
 }
 

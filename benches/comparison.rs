@@ -415,6 +415,10 @@ fn hazarc_load(b: Bencher) {
     domain!(D, Membarrier, ThresholdReclamation);
     hazarc::Atomic::<Arc<_>, D>::bench_load(b, false);
 }
+#[divan::bench]
+fn hazarc_load_default_domain(b: Bencher) {
+    hazarc::Atomic::<Arc<_>, DefaultDomain>::bench_load(b, false);
+}
 #[cfg(all(feature = "pthread-domain", unix))]
 #[divan::bench]
 fn hazarc_load_pthread(b: Bencher) {
