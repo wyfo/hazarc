@@ -79,8 +79,6 @@
 //! which are dropped by their reclamation, or by the list's deallocation.
 
 use alloc::alloc::{alloc_zeroed, dealloc, handle_alloc_error};
-#[cfg(loom)]
-use core::ptr::addr_of_mut;
 use core::{
     alloc::Layout,
     any::TypeId,
@@ -90,7 +88,7 @@ use core::{
     marker::PhantomData,
     mem::{self, ManuallyDrop},
     ops::Deref,
-    ptr::NonNull,
+    ptr::{addr_of_mut, NonNull},
 };
 
 use crossbeam_utils::CachePadded;
@@ -142,6 +140,14 @@ pub trait Domain: Sized + Send + Sync + 'static {
     /// clones the Arc. A node has one more protection, dedicated to
     /// [`Atomic::load_transient`](crate::Atomic::load_transient).
     const PROTECTIONS_PER_NODE: usize;
+    // TODO
+    /// Whether the number of protections per node can be changed at runtime, until the allocation
+    /// of the first node, [`PROTECTIONS_PER_NODE`](Self::PROTECTIONS_PER_NODE) being then the
+    /// default; the reclamation goes through a vtable instantiated for the number set, so its scan
+    /// keeps a constant number of slots. Only `DefaultDomain` has a setter, so the number of other
+    /// domains never changes.
+    #[doc(hidden)]
+    const DYNAMIC_PROTECTIONS: bool = false;
     /// Synchronization of `Atomic` operations: [`Sequential`] for sequentially consistent
     /// operations, or an [`AsymmetricBarriers`] implementation.
     ///
@@ -848,6 +854,10 @@ pub struct DomainState<D: Domain> {
     /// The reclamation instance, notified of the retired Arcs, see [`DeferredReclamation`].
     pub(crate) reclamation: D::Reclamation,
     // TODO
+    /// With [`Domain::DYNAMIC_PROTECTIONS`], the number of protections per node set, null for the
+    /// default, flagged [`FROZEN`] once a node is about to be allocated.
+    protections: AtomicPtr<ProtectionsVTable<D>>,
+    // TODO
     /// Aligns the state to a cache line, as the ongoing reclamation count and the retired stack
     /// may be accessed a lot in read-write.
     _padding: CachePadded<()>,
@@ -878,9 +888,63 @@ impl<D: Domain> DomainState<D> {
             ongoing_reclamations: AtomicUsize::new(0),
             retired: RetiredList::new(),
             reclamation: <D::Reclamation as private::Reclamation>::NEW,
+            protections: AtomicPtr::new(NULL.cast()),
             _padding: CachePadded::new(()),
             _domain: PhantomData,
         }
+    }
+
+    // TODO
+    /// Sets the number of protections per node, see [`Domain::DYNAMIC_PROTECTIONS`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if a node has already been allocated.
+    #[cfg(feature = "default-domain")]
+    pub(crate) fn set_protections_per_node<const N: usize>(&self) {
+        // TODO
+        // Only the deferred reclamation goes through the vtable, the immediate writes scan the
+        // nodes with `PROTECTIONS_PER_NODE`.
+        assert!(D::DYNAMIC_PROTECTIONS && D::DEFERRED);
+        #[allow(clippy::let_unit_value)]
+        let () = Protections::<D, N>::NON_ZERO;
+        let vtable = ptr::from_ref(&Protections::<D, N>::VTABLE).cast_mut();
+        let mut current = self.protections.load(Relaxed);
+        loop {
+            assert!(
+                !current.has_flag(FROZEN),
+                "the protections per node must be set before the allocation of the first node"
+            );
+            match (self.protections).compare_exchange(current, vtable, Relaxed, Relaxed) {
+                Ok(_) => break,
+                Err(c) => current = c,
+            }
+        }
+    }
+
+    // TODO
+    /// Freezes the number of protections per node, before the allocation of a node, and returns it.
+    ///
+    /// Relaxed, as the vtables are static; the freeze happens before the publication of the node.
+    fn freeze_protections_per_node(&self) -> usize {
+        if !D::DYNAMIC_PROTECTIONS {
+            return D::PROTECTIONS_PER_NODE;
+        }
+        let mut current = self.protections.load(Relaxed);
+        while !current.has_flag(FROZEN) {
+            match (self.protections).compare_exchange(
+                current,
+                current.with_flag(FROZEN),
+                Relaxed,
+                Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(c) => current = c,
+            }
+        }
+        // SAFETY: the vtables are static
+        unsafe { current.without_flag(FROZEN).as_ref() }
+            .map_or(D::PROTECTIONS_PER_NODE, |vtable| vtable.protections)
     }
 
     // TODO
@@ -983,8 +1047,9 @@ impl<D: Domain> DomainState<D> {
             let node_ptr = node.map_or(&self.head, |n| node_field!(n.next));
             node = node.map_or_else(|| self.head(), |n| n.next());
             if node.is_none() {
-                let new_node =
-                    (allocated_node.0).get_or_insert_with(|| DomainNodeRef::<D>::allocate());
+                let new_node = (allocated_node.0).get_or_insert_with(|| {
+                    DomainNodeRef::<D>::allocate(self.freeze_protections_per_node())
+                });
                 // TODO
                 // SeqCst, so a reclamation traversing the list (with SeqCst loads, or after a
                 // SeqCst fence) cannot miss a node, before a protection stored in it, while the load of
@@ -1061,7 +1126,26 @@ impl<D: Domain> DomainState<D> {
     ///
     /// Returns the [`ReclamationResult`], e.g. the number of reclaimed Arcs.
     fn reclaim(&self) -> ReclamationResult {
-        let mut result = self.retired.reclaim();
+        let mut result = if D::DYNAMIC_PROTECTIONS {
+            let mut vtable = self.protections.load(Relaxed);
+            // TODO
+            // Not frozen: if no node is allocated, nothing has been retired, as a retire acquires a
+            // node; otherwise, the freeze happens before the publication of the first node, so it
+            // is observed after it.
+            if !vtable.has_flag(FROZEN) && !self.head.load(Acquire).is_null() {
+                vtable = self.protections.load(Relaxed);
+                debug_assert!(vtable.has_flag(FROZEN));
+            }
+            if !vtable.has_flag(FROZEN) {
+                ReclamationResult::default()
+            } else if let Some(vtable) = unsafe { vtable.without_flag(FROZEN).as_ref() } {
+                (vtable.reclaim)(&self.retired)
+            } else {
+                self.retired.reclaim(D::PROTECTIONS_PER_NODE)
+            }
+        } else {
+            self.retired.reclaim(D::PROTECTIONS_PER_NODE)
+        };
         private::Reclamation::on_reclaim::<D>(&self.reclamation, &mut result);
         result
     }
@@ -1083,6 +1167,31 @@ impl<D: Domain> fmt::Debug for DomainState<D> {
             )
             .finish()
     }
+}
+
+// TODO
+/// Flag of [`DomainState`]'s protections: the number of protections per node is frozen.
+const FROZEN: usize = 0b1;
+
+// TODO
+/// A number of protections per node set at runtime, see [`Domain::DYNAMIC_PROTECTIONS`].
+struct ProtectionsVTable<D: Domain> {
+    protections: usize,
+    // TODO
+    /// [`RetiredList::reclaim`] with a constant number of protections.
+    reclaim: fn(&RetiredList<D>) -> ReclamationResult,
+}
+
+#[cfg(feature = "default-domain")]
+struct Protections<D, const N: usize>(PhantomData<D>);
+
+#[cfg(feature = "default-domain")]
+impl<D: Domain, const N: usize> Protections<D, N> {
+    const NON_ZERO: () = assert!(N > 0, "no protection per node");
+    const VTABLE: ProtectionsVTable<D> = ProtectionsVTable {
+        protections: N,
+        reclaim: |retired| retired.reclaim(N),
+    };
 }
 
 // TODO
@@ -1117,8 +1226,11 @@ struct DomainNodeInner<D: Domain> {
     alive: loom::cell::Cell<()>,
     // Next `LOADING` generation (ABA counter)
     next_loading_generation: Cell<usize>,
-    // Wrapping around PROTECTIONS_PER_NODE
+    // Wrapping around the protections per node
     next_slot_idx: Cell<usize>,
+    // TODO
+    /// The number of protections per node, only read with [`Domain::DYNAMIC_PROTECTIONS`].
+    protections: usize,
     // TODO
     /// The state of the reclamation for the owner, reset at each acquisition, see
     /// [`DeferredReclamation::NodeState`].
@@ -1189,10 +1301,6 @@ impl<D: Domain> DomainNodeRef<D> {
     const SLOT_WORDS: usize = if D::RELEASING_FLAG { 2 } else { 1 };
 
     // TODO
-    /// Number of slots: the transient slot, the clone slot, then the round-robin slots.
-    const SLOT_COUNT: usize = Self::ROUND_ROBIN_SLOTS_IDX + D::PROTECTIONS_PER_NODE;
-
-    // TODO
     /// Index of the transient slot.
     const TRANSIENT_SLOT_IDX: usize = 0;
 
@@ -1206,8 +1314,8 @@ impl<D: Domain> DomainNodeRef<D> {
 
     /// Returns the node allocation layout, and the offset of its slots.
     #[inline(always)]
-    fn layout() -> (Layout, usize) {
-        let slot_words = Self::SLOT_COUNT * Self::SLOT_WORDS;
+    fn layout(protections: usize) -> (Layout, usize) {
+        let slot_words = (Self::ROUND_ROBIN_SLOTS_IDX + protections) * Self::SLOT_WORDS;
         let (layout, slots_offset) = Layout::new::<DomainNodeInner<D>>()
             .extend(Layout::array::<AtomicPtr<()>>(slot_words).unwrap())
             .unwrap();
@@ -1220,10 +1328,12 @@ impl<D: Domain> DomainNodeRef<D> {
 
     #[inline(always)]
     fn slot(self, idx: usize) -> SlotRef<D> {
-        debug_assert!(idx < Self::SLOT_COUNT);
+        debug_assert!(idx < Self::ROUND_ROBIN_SLOTS_IDX + self.protections());
         #[cfg(loom)]
         node_field!(self.alive).get();
-        let (_, slots_offset) = Self::layout();
+        // TODO
+        // The offset doesn't depend on the number of slots
+        let (_, slots_offset) = Self::layout(0);
         // SAFETY: the slots are in bounds of the node allocation
         let slots = unsafe { self.node.cast::<u8>().add(slots_offset) }.cast::<AtomicPtr<()>>();
         SlotRef {
@@ -1233,14 +1343,16 @@ impl<D: Domain> DomainNodeRef<D> {
         }
     }
 
-    fn allocate() -> DomainNodeRef<D> {
-        let (layout, _) = Self::layout();
+    fn allocate(protections: usize) -> DomainNodeRef<D> {
+        let (layout, _) = Self::layout(protections);
         // SAFETY: layout has non-zero size
         let ptr = unsafe { alloc_zeroed(layout) }.cast();
         let node = DomainNodeRef {
             node: NonNull::new(ptr).unwrap_or_else(|| handle_alloc_error(layout)),
             _domain: PhantomData,
         };
+        // SAFETY: the node is allocated
+        unsafe { addr_of_mut!((*node.as_ptr()).protections).write(protections) };
         // loom atomics have an internal state, so they cannot be zero-initialized
         #[cfg(loom)]
         unsafe {
@@ -1251,7 +1363,7 @@ impl<D: Domain> DomainNodeRef<D> {
             addr_of_mut!((*ptr).atomic_addr_slot).write(AtomicUsize::new(0));
             addr_of_mut!((*ptr).retired_ring).write(AtomicPtr::new(NULL.cast()));
             addr_of_mut!((*ptr).alive).write(loom::cell::Cell::new(()));
-            for i in 0..Self::SLOT_COUNT {
+            for i in 0..Self::ROUND_ROBIN_SLOTS_IDX + protections {
                 let slot = node.slot(i).ptr.as_ptr();
                 slot.write(AtomicPtr::new(NULL));
                 if D::RELEASING_FLAG {
@@ -1267,7 +1379,9 @@ impl<D: Domain> DomainNodeRef<D> {
     unsafe fn deallocate(self) {
         // load `self.next` to avoid data race
         debug_assert!(!node_field!(self.next).load(SeqCst).has_flag(IN_USE));
-        debug_assert!(self.slots().all(|s| s.load(Relaxed).is_null()));
+        debug_assert!(self
+            .slots(self.protections())
+            .all(|s| s.load(Relaxed).is_null()));
         debug_assert!(!self.has_retired());
         // TODO
         // A ring acquired by a reclamation, released or not, is still the node's one
@@ -1287,7 +1401,7 @@ impl<D: Domain> DomainNodeRef<D> {
             ptr::drop_in_place(addr_of_mut!((*ptr).generation_guards));
             ptr::drop_in_place(addr_of_mut!((*ptr).atomic_addr_slot));
             ptr::drop_in_place(addr_of_mut!((*ptr).retired_ring));
-            for i in 0..Self::SLOT_COUNT {
+            for i in 0..Self::ROUND_ROBIN_SLOTS_IDX + self.protections() {
                 let slot = self.slot(i).ptr.as_ptr();
                 ptr::drop_in_place(slot);
                 if D::RELEASING_FLAG {
@@ -1298,7 +1412,7 @@ impl<D: Domain> DomainNodeRef<D> {
             // alive is accessed in self.slot so it must be dropped after
             ptr::drop_in_place(addr_of_mut!((*ptr).alive));
         }
-        let (layout, _) = Self::layout();
+        let (layout, _) = Self::layout(self.protections());
         unsafe { dealloc(self.as_ptr().cast(), layout) }
     }
 
@@ -1376,17 +1490,33 @@ impl<D: Domain> DomainNodeRef<D> {
     }
 
     // TODO
-    /// Returns all the slots: the transient slot, the clone slot, then the round-robin slots.
+    /// Returns the number of protections of the node, see [`Domain::DYNAMIC_PROTECTIONS`].
     #[inline(always)]
-    pub(crate) fn slots(self) -> impl Iterator<Item = SlotRef<D>> + Clone {
-        (0..Self::SLOT_COUNT).map(move |idx| self.slot(idx))
+    pub(crate) fn protections(self) -> usize {
+        if D::DYNAMIC_PROTECTIONS {
+            *node_field!(self.protections)
+        } else {
+            D::PROTECTIONS_PER_NODE
+        }
+    }
+
+    // TODO
+    /// Returns all the slots: the transient slot, the clone slot, then the round-robin slots.
+    ///
+    /// `protections` must be the node's number of protections, passed by the scans as a constant,
+    /// so the slot traversal is unrolled and vectorized.
+    #[inline(always)]
+    pub(crate) fn slots(self, protections: usize) -> impl Iterator<Item = SlotRef<D>> + Clone {
+        debug_assert_eq!(protections, self.protections());
+        (0..Self::ROUND_ROBIN_SLOTS_IDX + protections).map(move |idx| self.slot(idx))
     }
 
     // TODO
     /// Returns the round-robin slots.
     #[inline(always)]
     pub(crate) fn round_robin_slots(self) -> impl Iterator<Item = SlotRef<D>> + Clone {
-        (Self::ROUND_ROBIN_SLOTS_IDX..Self::SLOT_COUNT).map(move |idx| self.slot(idx))
+        (Self::ROUND_ROBIN_SLOTS_IDX..Self::ROUND_ROBIN_SLOTS_IDX + self.protections())
+            .map(move |idx| self.slot(idx))
     }
 
     /// Returns the next slot in round-robin order.
@@ -1394,12 +1524,20 @@ impl<D: Domain> DomainNodeRef<D> {
     pub(crate) fn next_slot(self) -> SlotRef<D> {
         assert!(D::PROTECTIONS_PER_NODE > 0, "no protection per node");
         let slot_idx = match D::PROTECTIONS_PER_NODE {
-            1 => 0,
+            1 if !D::DYNAMIC_PROTECTIONS => 0,
             _ => node_field!(self.next_slot_idx).get(),
         };
-        // SAFETY: the index is always wrapped around `PROTECTIONS_PER_NODE`
-        // It lets the compiler know that the slot is a round-robin one.
-        unsafe { hint::assert_unchecked(slot_idx < D::PROTECTIONS_PER_NODE) };
+        // TODO
+        // SAFETY: the index is always wrapped around the node's protections, i.e.
+        // `PROTECTIONS_PER_NODE` without `DYNAMIC_PROTECTIONS`, so it is a round-robin slot's one;
+        // with `DYNAMIC_PROTECTIONS`, the bound only tells the compiler that the slot index cannot
+        // overflow to the transient or clone slot.
+        let bound = if D::DYNAMIC_PROTECTIONS {
+            usize::MAX - Self::ROUND_ROBIN_SLOTS_IDX
+        } else {
+            D::PROTECTIONS_PER_NODE
+        };
+        unsafe { hint::assert_unchecked(slot_idx < bound) };
         self.slot(Self::ROUND_ROBIN_SLOTS_IDX + slot_idx)
     }
 
@@ -1407,12 +1545,21 @@ impl<D: Domain> DomainNodeRef<D> {
     ///
     /// # Safety
     // TODO
-    /// `slot` must be one of the node's round-robin slots.
+    /// `slot` must be one of the node's round-robin slots, and `protections` the node's number of
+    /// protections, see [`Self::protections`] (read with the slot index on the load path).
     #[inline(always)]
-    pub(crate) unsafe fn set_next_slot_after(self, slot: SlotRef<D>) {
+    pub(crate) unsafe fn set_next_slot_after(self, slot: SlotRef<D>, protections: usize) {
         // SAFETY: same function contract
         let start_slot = self.slot(Self::ROUND_ROBIN_SLOTS_IDX);
         let slot_idx = unsafe { slot.ptr.offset_from_unsigned(start_slot.ptr) / Self::SLOT_WORDS };
+        if D::DYNAMIC_PROTECTIONS {
+            node_field!(self.next_slot_idx).set(if slot_idx + 1 == protections {
+                0
+            } else {
+                slot_idx + 1
+            });
+            return;
+        }
         // SAFETY: same function contract
         unsafe { hint::assert_unchecked(slot_idx < D::PROTECTIONS_PER_NODE) };
         if D::PROTECTIONS_PER_NODE > 1 {
@@ -1625,7 +1772,8 @@ impl<D: Domain> fmt::Debug for SlotRef<D> {
 pub(crate) const SEQ_CST_LOAD_IS_FREE: bool =
     cfg!(any(target_arch = "x86", target_arch = "x86_64"));
 
-/// Default domain with 32 protections per node, [`Membarrier`]
+/// Default domain with 32 protections per node (see
+/// [`set_protections_per_node`](Self::set_protections_per_node)), [`Membarrier`]
 /// synchronization and [`ThresholdReclamation`]: the retired Arcs are reclaimed in the retiring
 /// thread, or by an executor, see
 /// [`DelegatedReclamation::set_executor`].
@@ -1636,6 +1784,7 @@ pub struct DefaultDomain;
 #[cfg(feature = "default-domain")]
 impl Domain for DefaultDomain {
     const PROTECTIONS_PER_NODE: usize = 32;
+    const DYNAMIC_PROTECTIONS: bool = true;
     type Synchronization = Membarrier;
     type Reclamation = ThresholdReclamation;
     #[cfg(not(loom))]
@@ -1686,6 +1835,31 @@ impl Domain for DefaultDomain {
             }
             GUARD.try_with(|_| ()).ok();
         }
+    }
+}
+
+#[cfg(feature = "default-domain")]
+impl DefaultDomain {
+    // TODO
+    /// Sets the number of protections per node, 32 by default (see
+    /// [`Domain::PROTECTIONS_PER_NODE`]), e.g. from a configuration read at the program's start.
+    ///
+    /// A reclamation is compiled for each number set, so its scan keeps a constant number of slots.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `N` is zero (at compile time), or if a node of the domain has already been
+    /// allocated, e.g. by a load.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use hazarc::DefaultDomain;
+    ///
+    /// DefaultDomain::set_protections_per_node::<8>();
+    /// ```
+    pub fn set_protections_per_node<const N: usize>() {
+        Self::state().set_protections_per_node::<N>();
     }
 }
 
