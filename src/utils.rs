@@ -32,13 +32,17 @@ pub const NULL: *mut () = ptr::null_mut();
 /// Pointer tags are stored in the 2 LSBs (`ArcPtr` pointers are aligned to 4).
 pub(crate) const TAG_MASK: usize = 0b11;
 
-pub(crate) trait TaggedPtr: Sized {
+pub(crate) trait TaggedPtr: Sized + Copy {
     fn tag(self) -> usize;
     fn set_tag(self, tag: usize) -> Self;
     fn unset_tag(self, tag: usize) -> Self;
     fn with_flag(self, flag: usize) -> Self;
     fn without_flag(self, flag: usize) -> Self;
     fn has_flag(self, flag: usize) -> bool;
+    #[inline(always)]
+    fn strip_flag(self, flag: usize) -> Option<Self> {
+        self.has_flag(flag).then(|| self.without_flag(flag))
+    }
 }
 impl<T> TaggedPtr for *mut T {
     #[inline(always)]
@@ -129,6 +133,22 @@ macro_rules! abort_before_overflow {
     };
 }
 pub(crate) use abort_before_overflow;
+
+// TODO
+/// Asserts at compile time (post-monomorphization) a condition on a const generic parameter,
+/// e.g. `assert_const!(N as usize > 0, "message")`, as `const { assert!(..) }` needs 1.79.
+#[cfg(feature = "default-domain")]
+macro_rules! assert_const {
+    ($x:ident as $ty:ident $($tt:tt)*) => {{
+        struct AssertConst<const $x: $ty>;
+        impl<const $x: $ty> AssertConst<$x> {
+            const ASSERT: () = assert!($x $($tt)*);
+        }
+        AssertConst::<$x>::ASSERT
+    }};
+}
+#[cfg(feature = "default-domain")]
+pub(crate) use assert_const;
 
 // TODO
 /// Also the threshold between linear and binary search in [`AddrSet::contains`]: measured,

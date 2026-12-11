@@ -939,7 +939,7 @@ impl<D: Domain> RetiredList<D> {
     /// protected, and keeps the others with the remaining Arcs.
     ///
     /// `protections` is the number of protections per node, a constant, see
-    /// [`Domain::DYNAMIC_PROTECTIONS`].
+    /// [`Domain::DEFAULT_DOMAIN`].
     #[inline(always)]
     pub(crate) fn reclaim(&self, protections: usize) -> ReclamationResult {
         let mut acquired = Vec::new();
@@ -1011,11 +1011,10 @@ impl<D: Domain> RetiredList<D> {
         let mut is_protected = |retired: &mut Retired<D>| {
             if let Some(atomic) = NonNull::new(retired.atomic) {
                 retired.atomic = NULL;
-                if retired.vtable.has_flag(HELPING) {
+                if let Some(vtable) = retired.vtable.strip_flag(HELPING) {
                     // TODO
                     // The helping drops the `Atomic` reference, even without pending load, as
                     // it must not be kept alive while the Arc is protected
-                    let vtable = retired.vtable.without_flag(HELPING);
                     let helping_vtable = vtable.cast::<HelpingVTable<D>>();
                     // SAFETY: the reference is owned, and matches the vtable; the nodes are not
                     // deallocated

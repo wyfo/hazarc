@@ -170,15 +170,18 @@ impl<A: ArcPtr, D: Domain> Atomic<A, D> {
         };
         // TODO
         // Read right after the slot index, adjacent in the node, so the load is not delayed by the
-        // barriers below, see `Domain::DYNAMIC_PROTECTIONS`.
+        // barriers below, see `Domain::DEFAULT_DOMAIN`.
         let protections = node.protections();
         // A free slot may have been released by a guard dropped in another thread. Acquire, so the
         // use of the released protection happens before the (Release) store of the new one.
         // With asymmetric barriers, it also orders the reset of the releasing flag after its set.
-        if !slot.load(Acquire).is_null() {
-            return self.load_find_available_slot(ptr, node);
+        if slot.load(Acquire).is_null() {
+            self.load_with_slot(ptr, node, slot, protections)
+        } else if transient {
+            self.load_find_available_slot_transient(ptr, node)
+        } else {
+            self.load_find_available_slot(ptr, node)
         }
-        self.load_with_slot(ptr, node, slot, protections)
     }
 
     #[inline(always)]
@@ -221,17 +224,26 @@ impl<A: ArcPtr, D: Domain> Atomic<A, D> {
     }
 
     #[cold]
+    fn load_find_available_slot_transient(
+        &self,
+        ptr: *mut (),
+        node: DomainNodeRef<D>,
+    ) -> Guard<A, D> {
+        #[cfg(feature = "tracing")]
+        tracing::warn!(
+            "`load_transient` called while a transient guard of the thread is still alive"
+        );
+        self.load_find_available_slot(ptr, node)
+    }
+
+    #[cold]
     fn load_find_available_slot(&self, ptr: *mut (), node: DomainNodeRef<D>) -> Guard<A, D> {
         let slot = (node.round_robin_slots())
             // Acquire, see `load_impl`
             .find(|slot| slot.load(Acquire).is_null())
             .unwrap_or_else(|| {
                 #[cfg(feature = "tracing")]
-                tracing::trace!(
-                    domain = core::any::type_name::<D>(),
-                    slots = node.protections(),
-                    "no slot available, the loaded Arc is must be cloned"
-                );
+                tracing::trace!("no slot available, the loaded Arc is cloned");
                 node.clone_slot()
             });
         self.load_with_slot(ptr, node, slot, node.protections())
