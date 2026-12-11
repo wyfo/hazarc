@@ -43,6 +43,7 @@ loom = "0.7.2"
 const_fn = "0.4.12"
 
 [dev-dependencies]
+aarc = "0.4.0"
 arc-swap = "1.9.5"
 crossbeam-epoch = "0.9.21"
 divan = "0.1.21"

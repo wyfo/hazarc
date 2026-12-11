@@ -354,6 +354,25 @@ impl StoreBench for RwLockClone<Arc<usize>> {
     }
 }
 
+struct Aarc(aarc::AtomicArc<usize>);
+impl Default for Aarc {
+    fn default() -> Self {
+        Self(aarc::AtomicArc::new(0))
+    }
+}
+impl LoadBench for Aarc {
+    type Guard<'a> = Option<aarc::Guard<'static, usize>>;
+    fn load(&self) -> Self::Guard<'_> {
+        self.0.load()
+    }
+}
+impl LoadBench for aarc::AtomicArc<usize> {
+    type Guard<'a> = Option<aarc::Guard<'static, usize>>;
+    fn load(&self) -> Self::Guard<'_> {
+        self.load()
+    }
+}
+
 #[derive(Default)]
 struct LoadSpin<T>(T);
 impl<T: LoadBench> LoadBench for LoadSpin<T> {
@@ -408,6 +427,15 @@ fn epoch_load(b: Bencher) {
 #[divan::bench]
 fn epoch_load_contended(b: Bencher) {
     Epoch::bench_load_contended(b, false);
+}
+
+#[divan::bench]
+fn aarc_load(b: Bencher) {
+    Aarc::bench_load(b, false);
+}
+#[divan::bench]
+fn aarc_load_none(b: Bencher) {
+    aarc::AtomicArc::<usize>::bench_load(b, false);
 }
 
 #[divan::bench]
