@@ -333,3 +333,62 @@ pub(crate) mod ptr {
         null_mut::<u8>().wrapping_add(addr).cast()
     }
 }
+
+#[cfg(any(
+    feature = "membarrier",
+    feature = "default-thread-executor",
+    feature = "default-tokio-executor"
+))]
+#[allow(dead_code)] // `membarrier` only uses it on some platforms
+pub(crate) mod sync {
+    use core::{cell::UnsafeCell, mem::MaybeUninit};
+    use std::sync::Once;
+
+    // 1.70: `sync::OnceLock`
+    pub(crate) struct OnceLock<T> {
+        once: Once,
+        value: UnsafeCell<MaybeUninit<T>>,
+    }
+
+    // SAFETY: the value is written once, under `once`, and only shared after it
+    unsafe impl<T: Send + Sync> Sync for OnceLock<T> {}
+    // SAFETY: the value is owned
+    unsafe impl<T: Send> Send for OnceLock<T> {}
+
+    impl<T> OnceLock<T> {
+        pub(crate) const fn new() -> Self {
+            Self {
+                once: Once::new(),
+                value: UnsafeCell::new(MaybeUninit::uninit()),
+            }
+        }
+
+        pub(crate) fn get(&self) -> Option<&T> {
+            if !self.once.is_completed() {
+                return None;
+            }
+            // SAFETY: written before the completion of `once`, which synchronizes with it
+            Some(unsafe { (*self.value.get()).assume_init_ref() })
+        }
+
+        pub(crate) fn get_or_init(&self, f: impl FnOnce() -> T) -> &T {
+            // TODO
+            // `call_once_force`, so that a panicking `f` doesn't poison it, as `OnceLock`
+            self.once.call_once_force(|_| {
+                // SAFETY: the single writer, under `once`
+                unsafe { (*self.value.get()).write(f()) };
+            });
+            // SAFETY: written before the completion of `once`
+            unsafe { (*self.value.get()).assume_init_ref() }
+        }
+    }
+
+    impl<T> Drop for OnceLock<T> {
+        fn drop(&mut self) {
+            if self.once.is_completed() {
+                // SAFETY: written before the completion of `once`
+                unsafe { self.value.get_mut().assume_init_drop() };
+            }
+        }
+    }
+}

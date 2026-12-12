@@ -178,11 +178,10 @@ impl crate::domain::Synchronization for Membarrier {}
 mod unix {
     use std::{
         io,
-        sync::{
-            atomic::{fence, Ordering::SeqCst},
-            OnceLock,
-        },
+        sync::atomic::{fence, Ordering::SeqCst},
     };
+
+    use crate::msrv::sync::OnceLock;
 
     /// Set if the `membarrier` system call is supported, see `Membarrier::light_barrier`.
     #[cfg(not(any(
