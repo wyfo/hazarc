@@ -1,10 +1,10 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{
+    Cache,
     arc::ArcPtr,
     atomic::{Atomic, AtomicRef, Guard},
     domain::{Domain, Reclaimable},
-    Cache,
 };
 
 impl<A: ArcPtr + Serialize, D: Domain> Serialize for Atomic<A, D> {

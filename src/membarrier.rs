@@ -178,10 +178,11 @@ impl crate::domain::Synchronization for Membarrier {}
 mod unix {
     use std::{
         io,
-        sync::atomic::{fence, Ordering::SeqCst},
+        sync::{
+            OnceLock,
+            atomic::{Ordering::SeqCst, fence},
+        },
     };
-
-    use crate::msrv::sync::OnceLock;
 
     /// Set if the `membarrier` system call is supported, see `Membarrier::light_barrier`.
     #[cfg(not(any(
@@ -254,8 +255,8 @@ mod unix {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     use libc::{
-        SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, MEMBARRIER_CMD_QUERY,
-        MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED,
+        MEMBARRIER_CMD_PRIVATE_EXPEDITED, MEMBARRIER_CMD_QUERY,
+        MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, SYS_membarrier,
     };
 
     // `libc` doesn't define these constants for FreeBSD (`membarrier` is supported since 14.1)
@@ -303,15 +304,14 @@ mod unix {
         any(target_arch = "x86", target_arch = "x86_64")
     ))]
     mod mprotect {
+        use core::ptr;
         use std::{
             io,
             sync::{
-                atomic::{AtomicUsize, Ordering::SeqCst},
                 Mutex, PoisonError,
+                atomic::{AtomicUsize, Ordering::SeqCst},
             },
         };
-
-        use crate::msrv::ptr;
 
         #[derive(Clone, Copy)]
         pub(crate) struct Page(*mut libc::c_void, usize);
@@ -391,7 +391,7 @@ mod apple {
 
     use mach2::{
         error::{err_get_code, err_get_sub, err_get_system},
-        kern_return::{kern_return_t, KERN_SUCCESS},
+        kern_return::{KERN_SUCCESS, kern_return_t},
         mach_port::mach_port_deallocate,
         mach_types::thread_act_array_t,
         message::mach_msg_type_number_t,

@@ -95,7 +95,7 @@ impl<A: AtomicRef> From<A> for Cache<A> {
 mod tests {
     use alloc::sync::Arc;
 
-    use crate::{domain::test_domain, Atomic, Cache};
+    use crate::{Atomic, Cache, domain::test_domain};
 
     #[test]
     fn cache() {

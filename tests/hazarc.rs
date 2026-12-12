@@ -11,7 +11,7 @@ use hazarc::{
 };
 use rstest::rstest;
 
-use crate::loom::{disable_reserved_nodes, model, thread, Arc, Cell, ModelDomain};
+use crate::loom::{Arc, Cell, ModelDomain, disable_reserved_nodes, model, thread};
 
 mod loom;
 

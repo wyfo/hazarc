@@ -1,4 +1,4 @@
-// 1.82: `addr_of` --> `&raw const`
+use core::ptr;
 
 use crate::loom::sync::atomic::{AtomicPtr, Ordering};
 
@@ -19,67 +19,6 @@ impl<T> OptionNonNullExt<T> for Option<ptr::NonNull<T>> {
     }
 }
 
-// 1.76: `Result::inspect`
-#[allow(dead_code)]
-pub(crate) trait ResultExt<T, E>: Sized {
-    fn inspect<F: FnOnce(&T)>(self, f: F) -> Self;
-}
-
-impl<T, E> ResultExt<T, E> for Result<T, E> {
-    fn inspect<F: FnOnce(&T)>(self, f: F) -> Self {
-        if let Ok(ref t) = self {
-            f(t);
-        }
-        self
-    }
-}
-
-#[allow(dead_code)]
-pub(crate) trait StrictProvenance<T>: Sized + Copy {
-    type Addr;
-    fn addr(self) -> Self::Addr;
-    fn with_addr(self, addr: Self::Addr) -> Self;
-    fn map_addr(self, f: impl FnOnce(Self::Addr) -> Self::Addr) -> Self {
-        self.with_addr(f(self.addr()))
-    }
-}
-
-impl<T> StrictProvenance<T> for *const T {
-    type Addr = usize;
-    fn addr(self) -> Self::Addr {
-        self as usize
-    }
-    fn with_addr(self, addr: Self::Addr) -> Self {
-        let ptr_addr = self as isize;
-        let dest_addr = addr as isize;
-        let offset = dest_addr.wrapping_sub(ptr_addr);
-        self.cast::<u8>().wrapping_offset(offset).cast()
-    }
-}
-
-impl<T> StrictProvenance<T> for *mut T {
-    type Addr = usize;
-    fn addr(self) -> Self::Addr {
-        self as usize
-    }
-    fn with_addr(self, addr: Self::Addr) -> Self {
-        self.cast_const().with_addr(addr).cast_mut()
-    }
-}
-
-// 1.84: `NonNull::addr`/`NonNull::with_addr`
-impl<T> StrictProvenance<T> for ptr::NonNull<T> {
-    type Addr = core::num::NonZeroUsize;
-    fn addr(self) -> Self::Addr {
-        // SAFETY: the pointer is not null
-        unsafe { core::num::NonZeroUsize::new_unchecked(self.as_ptr().addr()) }
-    }
-    fn with_addr(self, addr: Self::Addr) -> Self {
-        // SAFETY: the address is not zero
-        unsafe { ptr::NonNull::new_unchecked(self.as_ptr().with_addr(addr.get())) }
-    }
-}
-
 // 1.87: `offset_from_unsigned`
 #[allow(dead_code)]
 pub(crate) trait OffsetFromUnsigned<T> {
@@ -96,27 +35,13 @@ impl<T> OffsetFromUnsigned<T> for *const T {
     }
 }
 
-// TODO
-// 1.80: `NonNull::add`/`NonNull::write`, 1.87: `NonNull::offset_from_unsigned`; shadowed by the
-// inherent methods when available
+// 1.87: `NonNull::offset_from_unsigned`; shadowed by the inherent method when available
 #[allow(dead_code)]
 pub(crate) trait NonNullExt<T> {
-    unsafe fn add(self, count: usize) -> Self;
-    unsafe fn write(self, val: T);
     unsafe fn offset_from_unsigned(self, origin: ptr::NonNull<T>) -> usize;
 }
 
 impl<T> NonNullExt<T> for ptr::NonNull<T> {
-    #[inline(always)]
-    unsafe fn add(self, count: usize) -> Self {
-        // SAFETY: same function contract, the result is in bounds of the allocation, so non-null
-        unsafe { ptr::NonNull::new_unchecked(self.as_ptr().add(count)) }
-    }
-    #[inline(always)]
-    unsafe fn write(self, val: T) {
-        // SAFETY: same function contract
-        unsafe { self.as_ptr().write(val) }
-    }
     #[inline(always)]
     unsafe fn offset_from_unsigned(self, origin: ptr::NonNull<T>) -> usize {
         // SAFETY: same function contract
@@ -221,12 +146,6 @@ impl<T> VecExt<T> for alloc::vec::Vec<T> {
     }
 }
 
-pub(crate) mod prelude {
-    // TODO
-    // 1.80: `size_of`/`align_of` in the prelude
-    pub(crate) use core::mem::{align_of, size_of};
-}
-
 pub(crate) mod fmt {
     pub(crate) use core::fmt::*;
 
@@ -308,87 +227,8 @@ pub(crate) mod mem {
 pub(crate) mod hint {
     pub(crate) use core::hint::*;
 
-    // 1.81: `hint::assert_unchecked`
-    #[inline(always)]
-    pub(crate) const unsafe fn assert_unchecked(cond: bool) {
-        if !cond {
-            unsafe { unreachable_unchecked() }
-        }
-    }
-
     // 1.95: `hint::cold_path`
     #[cold]
     #[inline(always)]
     pub(crate) const fn cold_path() {}
-}
-
-pub(crate) mod ptr {
-    pub(crate) use core::ptr::*;
-
-    pub(crate) const fn from_ref<T: ?Sized>(t: &T) -> *const T {
-        t as _
-    }
-
-    pub(crate) const fn without_provenance_mut<T>(addr: usize) -> *mut T {
-        null_mut::<u8>().wrapping_add(addr).cast()
-    }
-}
-
-#[cfg(any(
-    feature = "membarrier",
-    feature = "default-thread-executor",
-    feature = "default-tokio-executor"
-))]
-#[allow(dead_code)] // `membarrier` only uses it on some platforms
-pub(crate) mod sync {
-    use core::{cell::UnsafeCell, mem::MaybeUninit};
-    use std::sync::Once;
-
-    // 1.70: `sync::OnceLock`
-    pub(crate) struct OnceLock<T> {
-        once: Once,
-        value: UnsafeCell<MaybeUninit<T>>,
-    }
-
-    // SAFETY: the value is written once, under `once`, and only shared after it
-    unsafe impl<T: Send + Sync> Sync for OnceLock<T> {}
-    // SAFETY: the value is owned
-    unsafe impl<T: Send> Send for OnceLock<T> {}
-
-    impl<T> OnceLock<T> {
-        pub(crate) const fn new() -> Self {
-            Self {
-                once: Once::new(),
-                value: UnsafeCell::new(MaybeUninit::uninit()),
-            }
-        }
-
-        pub(crate) fn get(&self) -> Option<&T> {
-            if !self.once.is_completed() {
-                return None;
-            }
-            // SAFETY: written before the completion of `once`, which synchronizes with it
-            Some(unsafe { (*self.value.get()).assume_init_ref() })
-        }
-
-        pub(crate) fn get_or_init(&self, f: impl FnOnce() -> T) -> &T {
-            // TODO
-            // `call_once_force`, so that a panicking `f` doesn't poison it, as `OnceLock`
-            self.once.call_once_force(|_| {
-                // SAFETY: the single writer, under `once`
-                unsafe { (*self.value.get()).write(f()) };
-            });
-            // SAFETY: written before the completion of `once`
-            unsafe { (*self.value.get()).assume_init_ref() }
-        }
-    }
-
-    impl<T> Drop for OnceLock<T> {
-        fn drop(&mut self) {
-            if self.once.is_completed() {
-                // SAFETY: written before the completion of `once`
-                unsafe { self.value.get_mut().assume_init_drop() };
-            }
-        }
-    }
 }

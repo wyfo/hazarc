@@ -245,7 +245,7 @@ impl<D: Domain> ThreadExecutor<D> {
     /// ```rust
     /// use std::time::Duration;
     ///
-    /// use hazarc::{domain::ThreadExecutor, DefaultDomain};
+    /// use hazarc::{DefaultDomain, domain::ThreadExecutor};
     ///
     /// let executor = ThreadExecutor::<DefaultDomain>::spawn_as_executor(
     ///     Duration::from_millis(10),
@@ -501,9 +501,9 @@ fn panic_log() -> impl Drop {
     feature = "default-tokio-executor"
 ))]
 pub(crate) fn wake_default_executor() -> bool {
-    use std::{any::Any, boxed::Box};
+    use std::{any::Any, boxed::Box, sync::OnceLock};
 
-    use crate::{msrv::sync::OnceLock, DefaultDomain};
+    use crate::DefaultDomain;
 
     // TODO
     // The minimal period, see `ThreadExecutor::set_min_period`

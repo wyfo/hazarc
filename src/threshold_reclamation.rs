@@ -6,15 +6,16 @@ use core::{
     marker::PhantomData,
     mem::MaybeUninit,
     sync::atomic::{
-        fence, AtomicBool, AtomicUsize,
+        AtomicBool, AtomicUsize,
         Ordering::{AcqRel, Acquire, Relaxed, Release},
+        fence,
     },
 };
 
 use crate::{
     domain::{DeferredReclamation, DelegatedReclamation, Domain, DomainExt},
     reclamation::ReclamationResult,
-    utils::{defer, ErasedFn},
+    utils::{ErasedFn, defer},
 };
 
 // TODO
@@ -223,21 +224,23 @@ impl<const MONOTONIC_STATIC_WRITES: bool> DelegatedReclamation
     /// };
     ///
     /// use hazarc::{
-    ///     domain::{DelegatedReclamation, DomainExt},
     ///     DefaultDomain,
+    ///     domain::{DelegatedReclamation, DomainExt},
     /// };
     ///
     /// let (sender, receiver) = mpsc::sync_channel(1);
     /// DefaultDomain::reclamation()
     ///     .set_executor(move || sender.try_send(()) != Err(TrySendError::Disconnected(())));
-    /// thread::spawn(move || loop {
-    ///     let result = DefaultDomain::reclamation().executor_reclaim::<DefaultDomain>();
-    ///     let _ = if result.remaining > 0 {
-    ///         receiver.recv_timeout(Duration::from_secs(2)).ok()
-    ///     } else {
-    ///         receiver.recv().ok()
-    ///     };
-    ///     thread::sleep(Duration::from_millis(10)); // minimal period
+    /// thread::spawn(move || {
+    ///     loop {
+    ///         let result = DefaultDomain::reclamation().executor_reclaim::<DefaultDomain>();
+    ///         let _ = if result.remaining > 0 {
+    ///             receiver.recv_timeout(Duration::from_secs(2)).ok()
+    ///         } else {
+    ///             receiver.recv().ok()
+    ///         };
+    ///         thread::sleep(Duration::from_millis(10)); // minimal period
+    ///     }
     /// });
     /// ```
     ///

@@ -7,25 +7,26 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    alloc::Layout, borrow::Borrow, fmt, marker::PhantomData, mem::ManuallyDrop, ops::Deref,
+    alloc::Layout, borrow::Borrow, fmt, marker::PhantomData, mem::ManuallyDrop, ops::Deref, ptr,
     ptr::NonNull,
 };
 
 #[allow(unused_imports)]
-use crate::msrv::{prelude::*, NonNullExt, StrictProvenance, VecExt};
+use crate::msrv::{NonNullExt, VecExt};
 use crate::{
     arc::{ArcPtr, ArcPtrExt, DropVTable},
-    atomic::{Atomic, StableAtomicRef, INVALIDATED, LOADING},
+    atomic::{Atomic, INVALIDATED, LOADING, StableAtomicRef},
     domain::{
-        private, Domain, DomainNodeRef, GenerationGuard, PrivateDomainExt, SlotRef,
-        SEQ_CST_LOAD_IS_FREE,
+        Domain, DomainNodeRef, GenerationGuard, PrivateDomainExt, SEQ_CST_LOAD_IS_FREE, SlotRef,
+        private,
     },
     loom::sync::atomic::{
-        fence, AtomicUsize, Ordering,
+        AtomicUsize, Ordering,
         Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
+        fence,
     },
-    msrv::{mem::DropGuard, ptr},
-    utils::{AddrSet, AtomicThinVec, LoadAcquire, TaggedPtr, ThinVec, NULL},
+    msrv::mem::DropGuard,
+    utils::{AddrSet, AtomicThinVec, LoadAcquire, NULL, TaggedPtr, ThinVec},
 };
 
 // TODO
