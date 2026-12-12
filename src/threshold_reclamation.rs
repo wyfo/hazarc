@@ -66,8 +66,8 @@ pub struct ThresholdReclamation<const MONOTONIC_STATIC_WRITES: bool = true> {
     /// its CAS (the ownership of `wake_executor`).
     set_executor_exclusive: AtomicBool,
     // TODO
-    /// Whether `wake_executor` is set: written once, by the owner, before this flag (Release),
-    /// read after it (Acquire).
+    /// Whether `wake_executor` is set: written by the owner, before this flag (Release), read
+    /// after it (Acquire); cleared by `deallocate`, before the waker is dropped.
     wake_executor_set: AtomicBool,
     // TODO
     /// The waker of the executor, see [`ThresholdReclamation::set_executor`].
@@ -79,9 +79,9 @@ pub struct ThresholdReclamation<const MONOTONIC_STATIC_WRITES: bool = true> {
     executor_idle: AtomicBool,
 }
 
-// SAFETY: `wake_executor` is written once, by the single `set_executor` winning the
-// `executor_acquired` CAS, and only read after the release of `wake_executor_set`; `ErasedFn` is
-// `Sync`
+// SAFETY: `wake_executor` is written by the single `set_executor` winning the
+// `set_executor_exclusive` CAS, only read after the release of `wake_executor_set`, and dropped by
+// `deallocate`, which excludes any concurrent use; `ErasedFn` is `Sync`
 unsafe impl<const MONOTONIC_STATIC_WRITES: bool> Sync
     for ThresholdReclamation<MONOTONIC_STATIC_WRITES>
 {
@@ -110,8 +110,8 @@ impl<const MONOTONIC_STATIC_WRITES: bool> ThresholdReclamation<MONOTONIC_STATIC_
         if !self.wake_executor_set.load(Acquire) {
             return None;
         }
-        // SAFETY: set before `wake_executor_set`, never after; called in place (`F` may have
-        // interior mutability)
+        // SAFETY: set before `wake_executor_set`, only dropped by `deallocate`, which excludes any
+        // concurrent call; called in place (`F` may have interior mutability)
         Some(unsafe { (*self.wake_executor.get()).assume_init_ref() }.call())
     }
 
@@ -187,8 +187,9 @@ impl<const MONOTONIC_STATIC_WRITES: bool> DelegatedReclamation
     /// domain, returning `false` if it can't, e.g. if it is stopped: the retire reclaims in the
     /// thread then. It is called by the retire reaching the threshold, i.e. once per threshold of
     /// retires, and by the retires following an idle task; it must not block, e.g. sending to a
-    /// bounded channel. It is never dropped, the executor being set once; it is boxed (and leaked)
-    /// only if it doesn't fit in a pointer.
+    /// bounded channel. It is only dropped by
+    /// [`DomainExt::deallocate`](crate::domain::DomainExt::deallocate), after which another
+    /// executor can be set; it is boxed only if it doesn't fit in a pointer.
     ///
     /// The executor decides when to call the task: e.g. at least a minimal period after the
     /// previous call, so that the bursts of wakeups don't make the reclamations, and their heavy
@@ -287,11 +288,6 @@ impl<const MONOTONIC_STATIC_WRITES: bool> DelegatedReclamation
 impl<const MONOTONIC_STATIC_WRITES: bool> DeferredReclamation
     for ThresholdReclamation<MONOTONIC_STATIC_WRITES>
 {
-    const MONOTONIC_STATIC_WRITES: bool = MONOTONIC_STATIC_WRITES;
-    // TODO
-    /// The state of the in-thread reclamation of the node's owner, see `IN_THREAD_IDLE`.
-    type NodeState = u8;
-
     const NEW: Self = Self {
         retire_count: AtomicUsize::new(0),
         reclamation_threshold: AtomicUsize::new(DEFAULT_THRESHOLD),
@@ -300,6 +296,11 @@ impl<const MONOTONIC_STATIC_WRITES: bool> DeferredReclamation
         wake_executor: UnsafeCell::new(MaybeUninit::uninit()),
         executor_idle: AtomicBool::new(false),
     };
+    const MONOTONIC_STATIC_WRITES: bool = MONOTONIC_STATIC_WRITES;
+
+    // TODO
+    /// The state of the in-thread reclamation of the node's owner, see `IN_THREAD_IDLE`.
+    type NodeState = u8;
 
     fn on_retire<D: Domain<Reclamation = Self>>(&self) {
         // TODO
@@ -337,5 +338,20 @@ impl<const MONOTONIC_STATIC_WRITES: bool> DeferredReclamation
         // TODO
         // The counter can wrap around if a Retired is reclaimed before the counter increment
         Some(self.retire_count.load(Relaxed) as isize > 0)
+    }
+
+    // TODO
+    /// Drops the waker of the executor, if set, so that another one can be set, and resets the
+    /// counter; the threshold is kept.
+    unsafe fn deallocate(&self) {
+        if self.wake_executor_set.load(Relaxed) {
+            self.wake_executor_set.store(false, Relaxed);
+            // SAFETY: set before `wake_executor_set`; not called anymore, as no reclamation is
+            // ongoing nor started during the call (contract of `DomainExt::deallocate`)
+            unsafe { (*self.wake_executor.get()).assume_init_drop() };
+        }
+        self.set_executor_exclusive.store(false, Relaxed);
+        self.retire_count.store(0, Relaxed);
+        self.executor_idle.store(false, Relaxed);
     }
 }

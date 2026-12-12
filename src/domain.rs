@@ -308,13 +308,16 @@ pub trait DomainExt: Domain {
     }
     // TODO
     /// Deallocates the domain's state: its nodes, and with a deferred reclamation, its retired
-    /// Arcs, which are reclaimed first. The state stays usable.
+    /// Arcs, which are reclaimed first, then the reclamation's resources, see
+    /// [`DeferredReclamation::deallocate`]. The state stays usable.
     ///
     /// See also [`deallocate_domains`].
     ///
     /// # Safety
     ///
-    /// All the domain's nodes must have been released, and no reclamation must be ongoing.
+    /// All the domain's nodes must have been released, and no reclamation must be ongoing, nor
+    /// start during the call, e.g. by an executor, which must be stopped. No Arc must be retired
+    /// in the domain during the call, e.g. by the drop of the executor's waker.
     unsafe fn deallocate() {
         // SAFETY: same contract
         unsafe { Self::state().deallocate() };
@@ -545,6 +548,17 @@ pub trait DeferredReclamation: Sized + Send + Sync + 'static {
     fn has_retired<D: Domain<Reclamation = Self>>(&self) -> Option<bool> {
         None
     }
+    // TODO
+    /// Called last by [`DomainExt::deallocate`], after the reclamation of the retired Arcs and
+    /// the deallocation of the nodes, e.g. to free the resources of the reclamation; does nothing
+    /// by default.
+    ///
+    /// The domain stays usable, so must the reclamation.
+    ///
+    /// # Safety
+    ///
+    /// Must only be called by [`DomainExt::deallocate`].
+    unsafe fn deallocate(&self) {}
 }
 
 /// Arcs supported by the reclamation `R`, and thus storable in `Atomic` in a domain using `R`.
@@ -575,6 +589,7 @@ pub(crate) mod private {
         type NodeState: Default + Copy + Send;
         fn on_retire<D: Domain<Reclamation = Self>>(&self) {}
         fn on_reclaim<D: Domain<Reclamation = Self>>(&self, _result: &mut ReclamationResult) {}
+        unsafe fn deallocate(&self) {}
     }
 
     impl<const SERIALIZED: bool> Reclamation for Immediate<SERIALIZED> {
@@ -599,6 +614,11 @@ pub(crate) mod private {
         #[inline(always)]
         fn on_reclaim<D: Domain<Reclamation = Self>>(&self, result: &mut ReclamationResult) {
             DeferredReclamation::on_reclaim::<D>(self, result);
+        }
+        #[inline(always)]
+        unsafe fn deallocate(&self) {
+            // SAFETY: same contract
+            unsafe { DeferredReclamation::deallocate(self) };
         }
     }
 
@@ -1112,12 +1132,13 @@ impl<D: Domain> DomainState<D> {
         }
         let mut head = unsafe { DomainNodeRef::<D>::new(self.head.swap(NULL.cast(), SeqCst)) };
         while let Some(node) = head {
-            let next = node_field!(node.next).load(Acquire).without_flag(IN_USE);
-            #[allow(unused_unsafe)]
-            let next = unsafe { DomainNodeRef::new(next) };
+            head = node.next();
             unsafe { node.deallocate() };
-            head = next;
         }
+        // TODO
+        // Last, as the reclamation is used above, by the retires of the drops and `on_reclaim`.
+        // SAFETY: called by `DomainExt::deallocate`
+        unsafe { private::Reclamation::deallocate(&self.reclamation) };
     }
 
     /// Attempts to reclaim the retired Arcs of the domain.

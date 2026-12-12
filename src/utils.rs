@@ -236,7 +236,7 @@ impl AddrSet {
 
 // TODO
 /// A type-erased `Fn() -> R + Send + Sync + 'static`, stored in place if it fits in a pointer,
-/// otherwise leaked in a box; it is never dropped, see `ThresholdReclamation::set_executor`.
+/// otherwise in a box.
 pub(crate) struct ErasedFn<R> {
     // TODO
     /// The function if it fits, otherwise the pointer to its box.
@@ -244,6 +244,9 @@ pub(crate) struct ErasedFn<R> {
     // TODO
     /// Calls the function stored in `data`, whether in place or boxed.
     call: unsafe fn(*const MaybeUninit<*mut ()>) -> R,
+    // TODO
+    /// Drops the function stored in `data`, whether in place or boxed.
+    drop: unsafe fn(*mut MaybeUninit<*mut ()>),
 }
 
 // SAFETY: the erased function is `Send + Sync`, see `ErasedFn::new`
@@ -261,12 +264,16 @@ impl<R> ErasedFn<R> {
                 data,
                 // SAFETY: `F` is written in place
                 call: |data| unsafe { (*data.cast::<F>())() },
+                // SAFETY: `F` is written in place
+                drop: |data| unsafe { data.cast::<F>().drop_in_place() },
             }
         } else {
             Self {
-                data: MaybeUninit::new(Box::leak(Box::new(f)) as *mut F as *mut ()),
-                // SAFETY: the pointer to the leaked box of `F` is written
+                data: MaybeUninit::new(Box::into_raw(Box::new(f)).cast()),
+                // SAFETY: the pointer to the box of `F` is written
                 call: |data| unsafe { (*(*data).assume_init().cast::<F>())() },
+                // SAFETY: the pointer to the box of `F` is written
+                drop: |data| drop(unsafe { Box::from_raw((*data).assume_init().cast::<F>()) }),
             }
         }
     }
@@ -276,6 +283,13 @@ impl<R> ErasedFn<R> {
     pub(crate) fn call(&self) -> R {
         // SAFETY: `call` matches `data`, see `new`
         unsafe { (self.call)(&self.data) }
+    }
+}
+
+impl<R> Drop for ErasedFn<R> {
+    fn drop(&mut self) {
+        // SAFETY: `drop` matches `data`, see `new`
+        unsafe { (self.drop)(&mut self.data) }
     }
 }
 
