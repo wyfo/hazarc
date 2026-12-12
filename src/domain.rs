@@ -1926,8 +1926,8 @@ macro_rules! test_domain {
                 }
                 fn on_thread_node_acquired() {
                     std::thread_local! {
-                        static GUARD: std::mem::DropGuard<(), fn(())> =
-                            std::mem::DropGuard::new((), |_| $name::release_thread_node());
+                        static GUARD: crate::msrv::mem::DropGuard<(), fn(())> =
+                            crate::msrv::mem::DropGuard::new((), |_| $name::release_thread_node());
                     }
                     GUARD.try_with(|_| ()).ok();
                 }
