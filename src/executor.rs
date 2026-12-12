@@ -349,8 +349,8 @@ impl<D: Domain> Drop for ThreadExecutor<D> {
 pub struct TokioExecutor<D: Domain> {
     executor: Arc<ReclamationLoop>,
     // TODO
-    // Weak, as the task has ended when only the waker's `Arc` remains, see `spawn_as_executor_on`
-    notify: std::sync::Weak<tokio::sync::Notify>,
+    // Shared with the task and the waker, which uses the strong count, see `spawn_as_executor_on`
+    notify: Arc<tokio::sync::Notify>,
     task: Option<tokio::task::JoinHandle<()>>,
     _domain: PhantomData<D>,
 }
@@ -396,39 +396,40 @@ impl<D: Domain> TokioExecutor<D> {
     {
         let executor = Arc::new(ReclamationLoop::new(DEFAULT_MIN_PERIOD, DEFAULT_MAX_PERIOD));
         let notify = Arc::new(tokio::sync::Notify::new());
+        let (task_executor, task_notify) = (executor.clone(), notify.clone());
         let waker = notify.clone();
         D::reclamation().set_executor(move || {
             // TODO
-            // A single permit is stored if the task doesn't wait, as a bounded channel; the task
-            // has ended (panicked, or its runtime shut down) when only the waker's `Arc` remains
-            Arc::strong_count(&waker) > 1 && {
-                waker.notify_one();
-                true
+            // A single permit is stored if the task doesn't wait, as a bounded channel. The `Arc` is
+            // shared by the waker, the task and the handle: below 3, the task has ended (panicked,
+            // or its runtime shut down) or the handle has been dropped, which stops the task
+            if Arc::strong_count(&waker) <= 2 {
+                return false;
             }
+            waker.notify_one();
+            true
         });
-        let (task_executor, task_notify) = (executor.clone(), notify.clone());
         let task = async move {
             let _panic = panic_log();
             let notify = &*task_notify;
-            let wait = |timeout| async move {
-                match timeout {
-                    Some(timeout) => {
-                        let _ = tokio::time::timeout(timeout, notify.notified()).await;
-                    }
-                    None => notify.notified().await,
-                }
-            };
-            (task_executor)
+            task_executor
                 .run_async(
                     || D::reclamation().executor_reclaim::<D>(),
-                    wait,
+                    |timeout| async move {
+                        match timeout {
+                            Some(timeout) => {
+                                let _ = tokio::time::timeout(timeout, notify.notified()).await;
+                            }
+                            None => notify.notified().await,
+                        }
+                    },
                     tokio::time::Instant::now,
                 )
                 .await;
         };
         Self {
             executor,
-            notify: Arc::downgrade(&notify),
+            notify,
             task: Some(runtime.spawn(task)),
             _domain: PhantomData,
         }
@@ -459,11 +460,7 @@ impl<D: Domain> TokioExecutor<D> {
     // TODO
     /// Stops the task: the flag, then a wakeup (a permit stored if the task doesn't wait).
     fn stop(&self) {
-        self.executor.stop(|| {
-            if let Some(notify) = self.notify.upgrade() {
-                notify.notify_one();
-            }
-        });
+        self.executor.stop(|| self.notify.notify_one());
     }
 }
 
