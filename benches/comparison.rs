@@ -4,11 +4,11 @@ use std::{
     hint::black_box,
     mem::{DropGuard, ManuallyDrop},
     sync::{
+        Arc, Barrier, RwLock, RwLockReadGuard,
         atomic::{
             AtomicBool, AtomicUsize,
             Ordering::{AcqRel, Acquire, Relaxed},
         },
-        Arc, Barrier, RwLock, RwLockReadGuard,
     },
     thread::{self, LocalKey},
 };
@@ -19,11 +19,11 @@ use divan::Bencher;
 #[cfg(all(feature = "pthread-domain", unix))]
 use hazarc::pthread::{PthreadKey, PthreadKeyCreated};
 use hazarc::{
+    DefaultDomain,
     domain::{
         Domain, DomainExt, DomainNode, DomainState, Immediate, Membarrier, Reclaimable, Sequential,
         ThresholdReclamation,
     },
-    DefaultDomain,
 };
 
 // TODO

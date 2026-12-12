@@ -1,14 +1,14 @@
 [package]
 name = "hazarc"
 version = "0.2.0"
-edition = "2021"
+edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/wyfo/hazarc"
 readme = "README.md"
 keywords = ["atomic", "arc", "cache", "no_std"]
 categories = ["concurrency", "data-structures", "memory-management", "caching", "no-std"]
 description = "A wait-free AtomicArc optimized for read-intensive use cases."
-rust-version = "1.65"
+rust-version = "1.85"
 
 [features]
 default = ["default-domain"]

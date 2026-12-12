@@ -48,11 +48,11 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        features: [--no-default-features, "--no-default-features --features pthread-domain --features serde", "--features default-thread-executor --features default-tokio-executor"]
+        features: [--no-default-features, --all-features]
     steps:
       - uses: actions/checkout@v6
       - name: install toolchains
-        run: rustup update stable && rustup default stable && rustup toolchain install 1.65 --profile minimal
+        run: rustup update stable && rustup default stable && rustup toolchain install 1.85 --profile minimal
       - uses: taiki-e/install-action@cargo-hack
       - uses: Swatinem/rust-cache@v2
         with:

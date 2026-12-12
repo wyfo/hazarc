@@ -34,8 +34,8 @@
 //! };
 //!
 //! use hazarc::{
-//!     domain::{Domain, DomainExt, DomainNode, DomainState, Immediate, Sequential},
 //!     Atomic,
+//!     domain::{Domain, DomainExt, DomainNode, DomainState, Immediate, Sequential},
 //! };
 //!
 //! struct MyDomain;
@@ -79,8 +79,6 @@
 //! which are dropped by their reclamation, or by the list's deallocation.
 
 use alloc::alloc::{alloc_zeroed, dealloc, handle_alloc_error};
-#[cfg(any(loom, feature = "default-domain"))]
-use core::ptr::addr_of_mut;
 use core::{
     alloc::Layout,
     any::TypeId,
@@ -90,13 +88,14 @@ use core::{
     marker::PhantomData,
     mem::{self, ManuallyDrop},
     ops::Deref,
+    ptr,
     ptr::NonNull,
 };
 
 use crossbeam_utils::CachePadded;
 
 #[allow(unused_imports)]
-use crate::msrv::{prelude::*, AtomicPtrExt, NonNullExt, OptionNonNullExt, StrictProvenance};
+use crate::msrv::{AtomicPtrExt, NonNullExt, OptionNonNullExt};
 use crate::{
     arc::ArcPtr,
     atomic::Atomic,
@@ -104,9 +103,9 @@ use crate::{
         AtomicBool, AtomicPtr, AtomicUsize,
         Ordering::{Acquire, Relaxed, Release, SeqCst},
     },
-    msrv::{fmt, hint, ptr},
-    reclamation::{RetiredList, RetiredRing, RetiredRingHeader, Swapped, ACQUIRED, NON_EMPTY},
-    utils::{abort_before_overflow, defer, LoadAcquire, TaggedPtr, NULL},
+    msrv::{fmt, hint},
+    reclamation::{ACQUIRED, NON_EMPTY, RetiredList, RetiredRing, RetiredRingHeader, Swapped},
+    utils::{LoadAcquire, NULL, TaggedPtr, abort_before_overflow, defer},
 };
 
 // TODO
@@ -1373,18 +1372,18 @@ impl<D: Domain> DomainNodeRef<D> {
         // SAFETY: the node is allocated
         #[cfg(feature = "default-domain")]
         unsafe {
-            addr_of_mut!((*node.as_ptr()).protections).write(protections);
+            (&raw mut (*node.as_ptr()).protections).write(protections);
         }
         // loom atomics have an internal state, so they cannot be zero-initialized
         #[cfg(loom)]
         unsafe {
             let ptr = node.as_ptr();
-            addr_of_mut!((*ptr).next).write(AtomicPtr::new(NULL.cast()));
+            (&raw mut (*ptr).next).write(AtomicPtr::new(NULL.cast()));
             #[cfg(any(not(target_pointer_width = "64"), hazarc_test_generation_wrap))]
-            addr_of_mut!((*ptr).generation_guards).write(AtomicUsize::new(0));
-            addr_of_mut!((*ptr).atomic_addr_slot).write(AtomicUsize::new(0));
-            addr_of_mut!((*ptr).retired_ring).write(AtomicPtr::new(NULL.cast()));
-            addr_of_mut!((*ptr).alive).write(loom::cell::Cell::new(()));
+            (&raw mut (*ptr).generation_guards).write(AtomicUsize::new(0));
+            (&raw mut (*ptr).atomic_addr_slot).write(AtomicUsize::new(0));
+            (&raw mut (*ptr).retired_ring).write(AtomicPtr::new(NULL.cast()));
+            (&raw mut (*ptr).alive).write(loom::cell::Cell::new(()));
             for i in 0..Self::ROUND_ROBIN_SLOTS_IDX + protections {
                 let slot = node.slot(i).ptr.as_ptr();
                 slot.write(AtomicPtr::new(NULL));
@@ -1401,9 +1400,10 @@ impl<D: Domain> DomainNodeRef<D> {
     unsafe fn deallocate(self) {
         // load `self.next` to avoid data race
         debug_assert!(!node_field!(self.next).load(SeqCst).has_flag(IN_USE));
-        debug_assert!(self
-            .slots(self.protections())
-            .all(|s| s.load(Relaxed).is_null()));
+        debug_assert!(
+            self.slots(self.protections())
+                .all(|s| s.load(Relaxed).is_null())
+        );
         debug_assert!(!self.has_retired());
         // TODO
         // A ring acquired by a reclamation, released or not, is still the node's one
@@ -1418,11 +1418,11 @@ impl<D: Domain> DomainNodeRef<D> {
         #[cfg(loom)]
         unsafe {
             let ptr = self.as_ptr();
-            ptr::drop_in_place(addr_of_mut!((*ptr).next));
+            ptr::drop_in_place(&raw mut (*ptr).next);
             #[cfg(any(not(target_pointer_width = "64"), hazarc_test_generation_wrap))]
-            ptr::drop_in_place(addr_of_mut!((*ptr).generation_guards));
-            ptr::drop_in_place(addr_of_mut!((*ptr).atomic_addr_slot));
-            ptr::drop_in_place(addr_of_mut!((*ptr).retired_ring));
+            ptr::drop_in_place(&raw mut (*ptr).generation_guards);
+            ptr::drop_in_place(&raw mut (*ptr).atomic_addr_slot);
+            ptr::drop_in_place(&raw mut (*ptr).retired_ring);
             for i in 0..Self::ROUND_ROBIN_SLOTS_IDX + self.protections() {
                 let slot = self.slot(i).ptr.as_ptr();
                 ptr::drop_in_place(slot);
@@ -1432,7 +1432,7 @@ impl<D: Domain> DomainNodeRef<D> {
             }
             (*ptr).alive.set(());
             // alive is accessed in self.slot so it must be dropped after
-            ptr::drop_in_place(addr_of_mut!((*ptr).alive));
+            ptr::drop_in_place(&raw mut (*ptr).alive);
         }
         let (layout, _) = Self::layout(self.protections());
         unsafe { dealloc(self.as_ptr().cast(), layout) }
@@ -1483,7 +1483,7 @@ impl<D: Domain> DomainNodeRef<D> {
         let mut next = next_ptr.load(Relaxed);
         // TODO
         // Release for `next_slot` synchronization, SeqCst for `deallocate` synchronization; a
-        // failure is a node appended after this one, retried (no `AtomicPtr::fetch_and` in 1.65).
+        // failure is a node appended after this one, retried (no `AtomicPtr::fetch_and` in 1.85).
         while let Err(current) =
             next_ptr.compare_exchange(next, next.without_flag(IN_USE), SeqCst, Relaxed)
         {
@@ -1645,7 +1645,7 @@ impl<D: Domain> DomainNodeRef<D> {
     fn has_retired(self) -> bool {
         let ring = (self.retired_ring().load(Relaxed)).without_flag(ACQUIRED | NON_EMPTY);
         // SAFETY: the ring is not freed without owner nor reclamation
-        unsafe { ring.as_ref() }.map_or(false, |ring| !ring.is_empty())
+        unsafe { ring.as_ref() }.is_some_and(|ring| !ring.is_empty())
     }
 }
 

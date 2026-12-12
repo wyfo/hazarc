@@ -3,10 +3,9 @@
 use alloc::boxed::Box;
 #[cfg(target_has_atomic = "ptr")]
 use alloc::sync::Arc as StdArc;
-use core::{fmt, marker::PhantomData, mem::ManuallyDrop, ops::Deref, ptr::NonNull};
+use core::{fmt, marker::PhantomData, mem::ManuallyDrop, ops::Deref, ptr, ptr::NonNull};
 
 #[allow(unused_imports)]
-use crate::msrv::{prelude::*, StrictProvenance};
 pub use crate::reclamation::Swapped;
 use crate::{
     arc::{ArcPtr, ArcPtrExt, ArcRef, DropVTable, NonNullArcPtr},
@@ -15,15 +14,16 @@ use crate::{
         Reclaimable, SlotRef,
     },
     loom::{
-        sync::atomic::{
-            fence, AtomicPtr, Ordering,
-            Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
-        },
         AtomicPtrExt,
+        sync::atomic::{
+            AtomicPtr, Ordering,
+            Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
+            fence,
+        },
     },
-    msrv::{hint, ptr},
-    reclamation::{scan_domain, Retired},
-    utils::{LoadAcquire, TaggedPtr, NULL},
+    msrv::hint,
+    reclamation::{Retired, scan_domain},
+    utils::{LoadAcquire, NULL, TaggedPtr},
 };
 
 // Slot tags, see `TaggedPtr`.
@@ -671,7 +671,7 @@ impl<A: ArcPtr, D: Domain> Atomic<A, D> {
             D::PROTECTIONS_PER_NODE,
             true,
             move |slot, mut slot_ptr, loading| {
-                if loading.map_or(false, |loading| loading == self.addr()) {
+                if loading.is_some_and(|loading| loading == self.addr()) {
                     slot_ptr = self.help_loading_immediate(slot, slot_ptr, helper);
                 }
                 // TODO
@@ -1292,7 +1292,7 @@ macro_rules! atomic_ref {
                 // ignoring it.
                 #[cfg(true)]
                 #[forbid(dangerous_implicit_autorefs)]
-                let field: *const $atomic = unsafe { ::core::ptr::addr_of!((*root).$($field).+) };
+                let field: *const $atomic = unsafe { &raw const (*root).$($field).+ };
                 <$atomic as $crate::atomic::AtomicRef>::atomic(unsafe { &*field })
             }
         }

@@ -7,7 +7,7 @@ use alloc::sync::Weak;
 use core::{mem, mem::ManuallyDrop, ops::Deref, pin::Pin, ptr};
 
 #[allow(unused_imports)]
-use crate::msrv::{hint, ResultExt, StrictProvenance};
+use crate::msrv::hint;
 #[allow(unused_imports)]
 use crate::utils::TaggedPtr;
 use crate::{atomic::Guard, domain::Domain, utils::NULL};

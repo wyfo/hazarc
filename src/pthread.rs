@@ -147,7 +147,7 @@ mod tests {
     use std::{cell::Cell, ptr, sync::Barrier, thread};
 
     use super::PthreadKey;
-    use crate::domain::{test_domain, DomainExt, DomainNodeStorage};
+    use crate::domain::{DomainExt, DomainNodeStorage, test_domain};
 
     #[test]
     fn pthread_key() {

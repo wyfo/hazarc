@@ -11,19 +11,21 @@ use core::{
     marker::PhantomData,
     mem::{ManuallyDrop, MaybeUninit},
     pin::Pin,
+    ptr,
     ptr::NonNull,
     slice,
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
 
 #[allow(unused_imports)]
-use crate::msrv::{prelude::*, NonNullExt, StrictProvenance};
+use crate::msrv::NonNullExt;
 use crate::{
     loom::sync::atomic::{
-        fence, AtomicPtr, AtomicUsize,
+        AtomicPtr, AtomicUsize,
         Ordering::{Acquire, Relaxed, Release},
+        fence,
     },
-    msrv::{mem::DropGuard, ptr},
+    msrv::mem::DropGuard,
 };
 
 pub const NULL: *mut () = ptr::null_mut();

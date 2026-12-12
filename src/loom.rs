@@ -1,11 +1,10 @@
+#[allow(unused_imports)]
+use core::ptr;
 #[cfg(not(loom))]
 pub(crate) use core::sync;
 
 #[cfg(loom)]
 pub(crate) use loom::sync;
-
-#[allow(unused_imports)]
-use crate::msrv::ptr;
 
 pub(crate) trait AtomicPtrExt<T> {
     fn load_mut(&mut self) -> *mut T;

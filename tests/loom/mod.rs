@@ -18,7 +18,7 @@ use hazarc::{
 // TODO
 // The loom `Arc` detects the leaks, unlike `std::sync::Arc`
 #[cfg(loom)]
-pub use loom::{cell::Cell, sync::atomic::fence, sync::Arc, thread_local};
+pub use loom::{cell::Cell, sync::Arc, sync::atomic::fence, thread_local};
 
 // TODO
 /// The maximal number of threads spawned in a [`thread::scope`] (asserted by
@@ -260,7 +260,7 @@ pub mod thread {
     use std::{
         cell::RefCell,
         marker::PhantomData,
-        panic::{catch_unwind, AssertUnwindSafe},
+        panic::{AssertUnwindSafe, catch_unwind},
     };
 
     use loom::thread::JoinHandle;
