@@ -3,6 +3,7 @@
 
 use core::{
     cell::UnsafeCell,
+    marker::PhantomData,
     mem::MaybeUninit,
     sync::atomic::{
         fence, AtomicBool, AtomicUsize,
@@ -50,7 +51,7 @@ const IN_THREAD_PENDING: u8 = 2;
 /// periodically while some Arcs are retired; it is idle, without timeout, when nothing is
 /// retired.
 ///
-/// The reclaimed Arcs may be dropped outside of any async runtime context, unless the reclamation
+/// The reclaimed Arcs may be dropped outside any async runtime context, unless the reclamation
 /// is delegated to a task of the runtime, e.g. with `TokioExecutor` (`tokio-executor` feature). If
 /// the drop of a value needs one, e.g. to spawn a task with tokio, wrap the value in a
 /// [`DropGuard`](core::mem::DropGuard) whose function enters the context, e.g. tokio's
@@ -105,9 +106,21 @@ impl<const MONOTONIC_STATIC_WRITES: bool> ThresholdReclamation<MONOTONIC_STATIC_
     }
 
     // TODO
-    /// Calls the waker of the executor, if set.
-    fn wake_executor(&self) -> Option<bool> {
+    /// Calls the waker of the executor, if set; otherwise, for [`DefaultDomain`](crate::DefaultDomain)
+    /// with the `default-thread-executor` or `default-tokio-executor` feature, wakes its default
+    /// executor up, spawned at the first call, see `wake_default_executor`.
+    fn wake_executor<D: Domain<Reclamation = Self>>(&self) -> Option<bool> {
+        // TODO
+        // `D` is unused without the default executor features
+        let _ = PhantomData::<D>;
         if !self.wake_executor_set.load(Acquire) {
+            #[cfg(any(
+                feature = "default-thread-executor",
+                feature = "default-tokio-executor"
+            ))]
+            if D::DEFAULT_DOMAIN {
+                return Some(crate::executor::wake_default_executor());
+            }
             return None;
         }
         // SAFETY: set before `wake_executor_set`, only dropped by `deallocate`, which excludes any
@@ -132,7 +145,7 @@ impl<const MONOTONIC_STATIC_WRITES: bool> ThresholdReclamation<MONOTONIC_STATIC_
         // The Acquire fence synchronizes with the Release increment of the counter, so the retired
         // Arcs are visible.
         fence(Acquire);
-        if let Some(woken) = self.wake_executor() {
+        if let Some(woken) = self.wake_executor::<D>() {
             if woken {
                 return;
             }
@@ -230,6 +243,8 @@ impl<const MONOTONIC_STATIC_WRITES: bool> DelegatedReclamation
     ///
     /// See also the executors provided with the `thread-executor` and `tokio-executor` features,
     /// `ThreadExecutor` and `TokioExecutor`.
+    /// The `default-thread-executor` and `default-tokio-executor` features call it for
+    /// `DefaultDomain`, with one of these executors.
     fn set_executor(&self, wake: impl Fn() -> bool + Send + Sync + 'static) {
         if (self.set_executor_exclusive)
             .compare_exchange(false, true, Relaxed, Relaxed)
@@ -277,7 +292,7 @@ impl<const MONOTONIC_STATIC_WRITES: bool> DelegatedReclamation
         // `remaining` is the count after the reclamation, see `on_reclaim`
         let result = self.reclaim::<D>();
         if result.remaining >= threshold && result.reclaimed > 0 {
-            self.wake_executor();
+            self.wake_executor::<D>();
         } else if result.remaining == 0 {
             self.executor_idle.store(true, Relaxed);
         }
@@ -312,7 +327,7 @@ impl<const MONOTONIC_STATIC_WRITES: bool> DeferredReclamation
         // TODO
         // Wake idle executor
         } else if count == 1 {
-            self.wake_executor();
+            self.wake_executor::<D>();
         }
     }
 

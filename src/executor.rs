@@ -210,16 +210,6 @@ impl ReclamationLoop {
 }
 
 // TODO
-/// The default minimal period of the provided executors, see [`ThreadExecutor::set_min_period`].
-#[cfg(any(feature = "thread-executor", feature = "tokio-executor"))]
-const DEFAULT_MIN_PERIOD: Duration = Duration::from_millis(10);
-// TODO
-/// The default maximal period of the provided executors (folly's `kSyncTimePeriod`), see
-/// [`ThreadExecutor::set_max_period`].
-#[cfg(any(feature = "thread-executor", feature = "tokio-executor"))]
-const DEFAULT_MAX_PERIOD: Duration = Duration::from_secs(2);
-
-// TODO
 /// A dedicated thread, named `hazarc_reclamation`, running the reclamation task of the domain `D`
 /// with a [`ReclamationLoop`], see [`DelegatedReclamation::set_executor`] and
 /// [`DelegatedReclamation::executor_reclaim`].
@@ -246,23 +236,29 @@ impl<D: Domain> ThreadExecutor<D> {
     ///
     /// # Panics
     ///
-    /// Panics if an executor has already been set for the domain, or if the OS fails to create
-    /// the thread, as [`std::thread::spawn`].
+    /// Panics if an executor has already been set for the domain, if the OS fails to create the
+    /// thread, as [`std::thread::spawn`], or if the periods are invalid, see
+    /// [`ReclamationLoop::new`].
     ///
     /// # Examples
     ///
     /// ```rust
+    /// use std::time::Duration;
+    ///
     /// use hazarc::{domain::ThreadExecutor, DefaultDomain};
     ///
-    /// let executor = ThreadExecutor::<DefaultDomain>::spawn_as_executor();
+    /// let executor = ThreadExecutor::<DefaultDomain>::spawn_as_executor(
+    ///     Duration::from_millis(10),
+    ///     Duration::from_secs(2),
+    /// );
     /// // ...
     /// executor.join().unwrap();
     /// ```
-    pub fn spawn_as_executor() -> Self
+    pub fn spawn_as_executor(min_period: Duration, max_period: Duration) -> Self
     where
         D::Reclamation: DelegatedReclamation,
     {
-        let executor = Arc::new(ReclamationLoop::new(DEFAULT_MIN_PERIOD, DEFAULT_MAX_PERIOD));
+        let executor = Arc::new(ReclamationLoop::new(min_period, max_period));
         let (sender, receiver) = mpsc::sync_channel(1);
         let waker = sender.clone();
         // TODO
@@ -296,15 +292,15 @@ impl<D: Domain> ThreadExecutor<D> {
     // TODO
     /// Sets the minimal period since the previous call of the reclamation task, even when woken up,
     /// so that the bursts of wakeups don't make the reclamations, and their heavy barrier, follow
-    /// one another (10 milliseconds by default), see [`ReclamationLoop::set_min_period`].
+    /// one another, see [`ReclamationLoop::set_min_period`].
     pub fn set_min_period(&self, min_period: Duration) {
         self.executor.set_min_period(min_period);
     }
 
     // TODO
     /// Sets the period after which the reclamation task is called without wakeup, while it is not
-    /// idle, i.e. while some Arcs are retired below the threshold or still protected (2 seconds by
-    /// default, as folly's `kSyncTimePeriod`), see [`ReclamationLoop::set_max_period`].
+    /// idle, i.e. while some Arcs are retired below the threshold or still protected, see
+    /// [`ReclamationLoop::set_max_period`].
     pub fn set_max_period(&self, max_period: Duration) {
         self.executor.set_max_period(max_period);
     }
@@ -363,25 +359,30 @@ impl<D: Domain> TokioExecutor<D> {
     ///
     /// # Panics
     ///
-    /// Panics if called outside of a tokio runtime, as [`tokio::spawn`], or if an executor has
-    /// already been set for the domain.
+    /// Panics if called outside a tokio runtime, as [`tokio::spawn`], if an executor has already
+    /// been set for the domain, or if the periods are invalid, see [`ReclamationLoop::new`].
     ///
     /// # Examples
     ///
     /// ```rust
+    /// use std::time::Duration;
+    ///
     /// use hazarc::{domain::TokioExecutor, DefaultDomain};
     ///
     /// # tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-    /// let executor = TokioExecutor::<DefaultDomain>::spawn_as_executor();
+    /// let executor = TokioExecutor::<DefaultDomain>::spawn_as_executor(
+    ///     Duration::from_millis(10),
+    ///     Duration::from_secs(2),
+    /// );
     /// // ...
     /// executor.join().await.unwrap();
     /// # });
     /// ```
-    pub fn spawn_as_executor() -> Self
+    pub fn spawn_as_executor(min_period: Duration, max_period: Duration) -> Self
     where
         D::Reclamation: DelegatedReclamation,
     {
-        Self::spawn_as_executor_on(&tokio::runtime::Handle::current())
+        Self::spawn_as_executor_on(&tokio::runtime::Handle::current(), min_period, max_period)
     }
 
     // TODO
@@ -389,12 +390,17 @@ impl<D: Domain> TokioExecutor<D> {
     ///
     /// # Panics
     ///
-    /// Panics if an executor has already been set for the domain.
-    pub fn spawn_as_executor_on(runtime: &tokio::runtime::Handle) -> Self
+    /// Panics if an executor has already been set for the domain, or if the periods are invalid,
+    /// see [`ReclamationLoop::new`].
+    pub fn spawn_as_executor_on(
+        runtime: &tokio::runtime::Handle,
+        min_period: Duration,
+        max_period: Duration,
+    ) -> Self
     where
         D::Reclamation: DelegatedReclamation,
     {
-        let executor = Arc::new(ReclamationLoop::new(DEFAULT_MIN_PERIOD, DEFAULT_MAX_PERIOD));
+        let executor = Arc::new(ReclamationLoop::new(min_period, max_period));
         let notify = Arc::new(tokio::sync::Notify::new());
         let (task_executor, task_notify) = (executor.clone(), notify.clone());
         let waker = notify.clone();
@@ -482,4 +488,58 @@ fn panic_log() -> impl Drop {
             tracing::error!("reclamation executor panicked, the reclamation is in-thread again");
         }
     })
+}
+
+// TODO
+/// Spawns the default executor of [`DefaultDomain`](crate::DefaultDomain) at its first wakeup, if
+/// no executor is set: a [`TokioExecutor`] if called in a tokio runtime (`default-tokio-executor`
+/// feature), otherwise a [`ThreadExecutor`] (`default-thread-executor` feature); without them,
+/// returns `false` (in-thread reclamation). Called by `ThresholdReclamation::wake_executor` when no
+/// executor is set; the next wakeups go through the waker set by `spawn_as_executor*`.
+#[cfg(any(
+    feature = "default-thread-executor",
+    feature = "default-tokio-executor"
+))]
+pub(crate) fn wake_default_executor() -> bool {
+    use std::{any::Any, boxed::Box};
+
+    use crate::{msrv::sync::OnceLock, DefaultDomain};
+
+    // TODO
+    // The minimal period, see `ThreadExecutor::set_min_period`
+    const MIN_PERIOD: Duration = Duration::from_millis(10);
+    // TODO
+    // The maximal period (folly's `kSyncTimePeriod`), see `ThreadExecutor::set_max_period`
+    const MAX_PERIOD: Duration = Duration::from_secs(2);
+
+    // TODO
+    // Only kept alive, the executor being woken up by its waker
+    static DEFAULT_EXECUTOR: OnceLock<Box<dyn Any + Send + Sync>> = OnceLock::new();
+    // TODO
+    // The executor's loop reclaims as soon as it starts, so the spawn is a wakeup; a concurrent
+    // first wakeup waits for it in `get_or_init`
+    #[cfg(feature = "default-tokio-executor")]
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        DEFAULT_EXECUTOR.get_or_init(|| {
+            Box::new(TokioExecutor::<DefaultDomain>::spawn_as_executor_on(
+                &runtime, MIN_PERIOD, MAX_PERIOD,
+            ))
+        });
+        return true;
+    }
+    #[cfg(feature = "default-thread-executor")]
+    {
+        DEFAULT_EXECUTOR.get_or_init(|| {
+            Box::new(ThreadExecutor::<DefaultDomain>::spawn_as_executor(
+                MIN_PERIOD, MAX_PERIOD,
+            ))
+        });
+        true
+    }
+    #[cfg(not(feature = "default-thread-executor"))]
+    {
+        #[cfg(feature = "tracing")]
+        tracing::warn!("no tokio runtime to spawn the default reclamation executor in");
+        false
+    }
 }

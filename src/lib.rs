@@ -104,6 +104,15 @@
 //!   (Linux, Android, FreeBSD, Windows and Apple platforms only; on ARM, only AArch64).
 //! - `pthread-domain`: enables the `pthread` module, a thread-local node storage for `no_std`
 //!   environments using POSIX pthread thread-local storage (Unix only).
+//! - `default-thread-executor`: sets a `domain::ThreadExecutor` as the executor of
+//!   `DefaultDomain`, spawned at the first reclamation request, unless an executor is already
+//!   set.
+//! - `default-tokio-executor`: sets a `domain::TokioExecutor` as the executor of
+//!   `DefaultDomain`, spawned on the current runtime at the first reclamation request, unless an
+//!   executor is already set; outside a tokio runtime, falls back to `default-thread-executor` if
+//!   enabled, otherwise to in-thread reclamation.
+//!
+//!   Both are meant to be enabled by binaries, not by libraries.
 //! - `serde`: enables `serde` support.
 //! - `triomphe`: enables [`triomphe::Arc`](https://docs.rs/triomphe/latest/triomphe/struct.Arc.html) and [`triomphe::ThinArc`](https://docs.rs/triomphe/latest/triomphe/struct.ThinArc.html) support.
 // TODO
