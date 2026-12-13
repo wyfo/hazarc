@@ -379,42 +379,14 @@ impl<A: ArcPtr, D: Domain> Atomic<A, D> {
         }
     }
 
-    #[cold]
-    fn load_impl_cold(&self, ptr: *mut ()) -> Guard<A, D> {
-        self.load_impl(Some(ptr), None, false, false)
-    }
-
-    /// Returns a reference to the cached Arc if it is up-to-date, or loads the latest Arc.
-    #[inline]
-    pub fn load_cached_or_reload<'a>(&self, cached: &'a A) -> CachedOrReloaded<'a, A, D> {
-        let ptr = self.ptr.load(SeqCst);
-        if ptr == A::as_ptr(cached) {
-            CachedOrReloaded::Cached(cached)
-        } else {
-            CachedOrReloaded::Reloaded(self.load_impl_cold(ptr))
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn reload_cache(&self, ptr: *mut ()) -> A {
-        // SAFETY: `into_owned` loads return a guard without slot
-        unsafe {
-            self.load_impl(Some(ptr), None, false, true)
-                .into_owned_unchecked()
-        }
-    }
-
-    /// Returns a reference to the cached Arc, updating it when it is outdated.
+    /// Loads the raw pointer of the stored Arc, as returned by [`ArcPtr::as_ptr`].
     ///
-    /// See [`Cache`](crate::Cache) for a convenient wrapper around this method.
+    /// # Panics
+    ///
+    /// Panics if `order` is [`Release`] or [`AcqRel`], as [`AtomicPtr::load`].
     #[inline]
-    pub fn load_cached<'a>(&self, cached: &'a mut A) -> &'a A {
-        let ptr = self.ptr.load(SeqCst);
-        if ptr != A::as_ptr(cached) {
-            *cached = self.reload_cache(ptr);
-        }
-        cached
+    pub fn load_raw(&self, order: Ordering) -> *mut () {
+        self.ptr.load(order)
     }
 }
 
@@ -799,9 +771,7 @@ impl<A: NonNullArcPtr, D: Domain> Atomic<Option<A>, D> {
         self.ptr.load(SeqCst).is_null()
     }
 
-    /// Loads a protected Arc, as an `Option`.
-    ///
-    /// See [`load`](Self::load).
+    /// Shortcut for `self.load().transpose()`, see [`load`](Self::load).
     #[inline]
     pub fn load_opt(&self) -> Option<Guard<A, D>> {
         self.load().transpose()
@@ -942,19 +912,10 @@ impl<A: ArcPtr, D: Domain> Guard<A, D> {
         unsafe { ManuallyDrop::take(&mut ManuallyDrop::new(self).arc) }
     }
 
-    /// Returns `true` if the guard is outdated, i.e. the Arc currently stored in `atomic`
-    /// is not the protected one.
-    #[inline]
-    pub fn is_outdated(&self, atomic: &Atomic<A, D>) -> bool {
-        atomic.ptr.load(SeqCst) != ArcPtr::as_ptr(&*self.arc)
-    }
-
     /// Reload the guard if it is outdated.
-    #[inline]
-    pub fn reload(&mut self, atomic: &Atomic<A, D>) -> &mut Self {
-        let ptr = atomic.ptr.load(SeqCst);
-        if ptr != ArcPtr::as_ptr(&*self.arc) {
-            *self = atomic.load_impl_cold(ptr);
+    fn reload(&mut self, atomic: &Atomic<A, D>) -> &mut Self {
+        if atomic.ptr.load(SeqCst) != ArcPtr::as_ptr(&*self.arc) {
+            *self = atomic.load();
         }
         self
     }
@@ -1069,43 +1030,6 @@ impl<A: NonNullArcPtr, D: Domain> From<Option<Guard<A, D>>> for Guard<Option<A>,
         match value.map(ManuallyDrop::new) {
             Some(a) => Self::new(A::as_ptr(&a.arc), a.slot),
             None => Self::new(NULL, None),
-        }
-    }
-}
-
-/// Result of [`Atomic::load_cached_or_reload`].
-pub enum CachedOrReloaded<'a, A: ArcPtr, D: Domain> {
-    /// Cache Arc.
-    Cached(&'a A),
-    /// Reloaded Arc.
-    Reloaded(Guard<A, D>),
-}
-
-impl<A: ArcPtr + fmt::Debug, D: Domain> fmt::Debug for CachedOrReloaded<'_, A, D> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Cached(arc) => f.debug_tuple("Cached").field(arc).finish(),
-            Self::Reloaded(arc) => f.debug_tuple("Reloaded").field(arc).finish(),
-        }
-    }
-}
-
-impl<'a, A: NonNullArcPtr, D: Domain> CachedOrReloaded<'a, Option<A>, D> {
-    /// Transpose a `CachedOrReloaded<Option<A>>` into an `Option<CacheReloaded<A>>`.
-    pub fn transpose(self) -> Option<CachedOrReloaded<'a, A, D>> {
-        match self {
-            Self::Cached(arc) => arc.as_ref().map(CachedOrReloaded::Cached),
-            Self::Reloaded(arc) => arc.transpose().map(CachedOrReloaded::Reloaded),
-        }
-    }
-}
-
-impl<A: ArcPtr, D: Domain> Deref for CachedOrReloaded<'_, A, D> {
-    type Target = A;
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Cached(arc) => arc,
-            Self::Reloaded(arc) => arc,
         }
     }
 }
@@ -1301,4 +1225,77 @@ macro_rules! atomic_ref {
         {
         }
     };
+}
+
+/// A cache for a shared [`Atomic`].
+///
+/// Built on [`Atomic::load_raw`], it essentially makes loads of up-to-date Arcs free, but requires
+/// a mutable reference.
+///
+/// As the cache stores the latest loaded Arc, it can delay its reclamation until a new Arc
+/// is loaded.
+///
+/// # Examples
+///
+/// ```rust
+/// # use std::sync::Arc;
+/// # use hazarc::Atomic;
+/// let atomic = Arc::new(Atomic::<Arc<usize>>::from(0));
+/// let mut cache = hazarc::Cache::new(atomic);
+/// assert_eq!(**cache.load(), 0);
+/// cache.inner().store(1.into());
+/// assert_eq!(**cache.load(), 1);
+/// ```
+#[derive(Debug, Clone)]
+pub struct Cache<A: AtomicRef> {
+    inner: A,
+    cached: A::Arc,
+}
+
+impl<A: AtomicRef> Cache<A> {
+    /// Constructs a new `Cache`, loading and storing the up-to-date Arc.
+    #[inline]
+    pub fn new(inner: A) -> Self {
+        let cached = inner.atomic().load_owned();
+        Self { inner, cached }
+    }
+
+    /// Accesses the inner shared `Atomic`.
+    pub fn inner(&self) -> &A {
+        &self.inner
+    }
+
+    /// Consumes the cache to return the inner shared `Atomic`.
+    pub fn into_inner(self) -> A {
+        self.inner
+    }
+
+    /// Returns a reference to +the cached Arc, updating it when it is outdated.
+    #[inline]
+    pub fn load(&mut self) -> &A::Arc {
+        if self.inner.atomic().load_raw(SeqCst) != ArcPtr::as_ptr(&self.cached) {
+            self.reload();
+        }
+        &self.cached
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reload(&mut self) {
+        self.cached = self.inner.atomic().load_owned();
+    }
+}
+
+impl<A: AtomicRef<Arc = Option<B>>, B: NonNullArcPtr> Cache<A> {
+    /// Shortcut for `self.load().as_ref()`, see [`load`](Self::load).
+    #[inline]
+    pub fn load_opt(&mut self) -> Option<&B> {
+        self.load().as_ref()
+    }
+}
+
+impl<A: AtomicRef> From<A> for Cache<A> {
+    fn from(value: A) -> Self {
+        Self::new(value)
+    }
 }

@@ -274,27 +274,6 @@ impl<'scope, 'env> ScopeExt<'scope> for &'scope thread::Scope<'scope, 'env> {
 }
 
 #[rstest]
-fn is_outdated<D: ModelDomain<Reclamation = Immediate>>(#[values(di!(0))] _domain: D)
-where
-    Arc<usize>: Reclaimable<D::Reclamation>,
-{
-    model::<D>(|| {
-        let atomic = Atomic::<Arc<usize>, D>::new(Arc::new(0));
-        let guard = atomic.load();
-        assert!(!guard.is_outdated(&atomic));
-        let old = atomic.swap(Arc::new(1));
-        assert!(guard.is_outdated(&atomic));
-        atomic.store(old);
-        assert!(!guard.is_outdated(&atomic));
-        drop(guard);
-    });
-}
-
-// TODO
-/// Without reserved nodes, a load allocates its node concurrently with a store: the retire of a
-/// deferred store allocates the writer's node too, and the scan (of an immediate store, or of the
-/// reclamation) traverses the list while a node is appended.
-#[rstest]
 fn concurrent_node_allocation<D: ModelDomain>(#[values(d!(1), dm!(1), di!(1), dim!(1))] _domain: D)
 where
     Arc<usize>: Reclaimable<D::Reclamation>,
