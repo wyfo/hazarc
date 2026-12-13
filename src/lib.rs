@@ -256,7 +256,6 @@ extern crate std;
 
 pub mod arc;
 pub mod atomic;
-mod cache;
 pub mod domain;
 mod executor;
 mod loom;
@@ -273,7 +272,6 @@ mod msrv;
 mod serde;
 mod utils;
 
-pub use atomic::{Atomic, Guard};
-pub use cache::*;
+pub use atomic::{Atomic, Cache, Guard};
 #[cfg(feature = "default-domain")]
 pub use domain::DefaultDomain;

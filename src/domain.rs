@@ -1935,7 +1935,9 @@ macro_rules! test_domain {
         };
     };
 }
-#[cfg(all(test, feature = "std", not(loom)))]
+// TODO
+// Only used by `pthread` outside of this module
+#[cfg(all(test, feature = "std", not(loom), feature = "pthread-domain", unix))]
 pub(crate) use test_domain;
 
 #[cfg(all(test, feature = "std", not(loom)))]
